@@ -864,6 +864,13 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// The `IOSurfaceRef` backing this texture, valid while `self` is alive.
+    pub fn io_surface(&self) -> Option<NonNull<core::ffi::c_void>> {
+        self.raw
+            .iosurface()
+            .map(|surface| NonNull::from(&*surface).cast())
+    }
+
     /// Panics if called on a multi-plane texture
     pub fn raw_handle(&self) -> &ProtocolObject<dyn MTLTexture> {
         if self.plane1.is_some() {
@@ -1291,6 +1298,34 @@ impl Fence {
 
     pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
         self.shared_event.as_deref()
+    }
+}
+
+/// An `MTLSharedEvent` that can be shared with other APIs.
+#[derive(Clone, Debug)]
+pub struct SharedEvent(Retained<ProtocolObject<dyn MTLSharedEvent>>);
+
+unsafe impl Send for SharedEvent {}
+unsafe impl Sync for SharedEvent {}
+
+impl SharedEvent {
+    /// Makes the next submission on `queue` wait until the event reaches `value`.
+    pub fn stage_wait(&self, queue: &Queue, value: u64) {
+        queue.add_wait_event(self.0.clone(), value);
+    }
+
+    /// Makes the next submission on `queue` signal `value` once it completes.
+    pub fn stage_signal(&self, queue: &Queue, value: u64) {
+        queue.add_signal_event(self.0.clone(), value);
+    }
+
+    pub fn signaled_value(&self) -> u64 {
+        self.0.signaledValue()
+    }
+
+    /// The `id<MTLSharedEvent>`, valid while `self` is alive.
+    pub fn as_ptr(&self) -> NonNull<core::ffi::c_void> {
+        NonNull::from(&*self.0).cast()
     }
 }
 

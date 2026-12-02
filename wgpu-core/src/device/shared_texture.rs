@@ -1,0 +1,356 @@
+//! Textures whose memory is shared with other APIs or processes.
+//!
+//! wgpu allocates the memory and exports it. The texture can only be used
+//! between [`Texture::begin_shared_access`] and [`Texture::end_shared_access`].
+
+use alloc::sync::Arc;
+use core::{ffi::c_void, ptr::NonNull};
+
+use thiserror::Error;
+use wgt::error::{ErrorType, WebGpuError};
+
+use crate::{
+    device::{queue::Queue, resource::Device, DeviceError},
+    lock::{rank, Mutex},
+    resource::{
+        CreateTextureError, DestroyedResourceError, Labeled, ParentDevice, ResourceErrorIdent,
+        Texture, TextureDescriptor,
+    },
+};
+
+/// The formats a shared texture can have.
+pub const SHARED_TEXTURE_FORMATS: &[wgt::TextureFormat] = &[
+    wgt::TextureFormat::Bgra8Unorm,
+    wgt::TextureFormat::Rgba8Unorm,
+    wgt::TextureFormat::R8Unorm,
+    wgt::TextureFormat::Rgba16Float,
+    wgt::TextureFormat::R32Float,
+];
+
+#[derive(Clone, Debug, Error)]
+#[non_exhaustive]
+pub enum SharedTextureError {
+    #[error("Shared textures are not supported by this device")]
+    Unsupported,
+    #[error(
+        "Shared textures must be 2D, with one mip level, one layer, one sample and no view formats"
+    )]
+    InvalidDescriptor,
+    #[error("Textures of format {0:?} with these usages cannot be shared by this device")]
+    UnsupportedFormat(wgt::TextureFormat),
+    #[error("The native handle could not be exported")]
+    ExportFailed,
+    #[error("{0} is not a shared texture")]
+    NotShared(ResourceErrorIdent),
+    #[error("{0} is already being accessed")]
+    AlreadyAccessed(ResourceErrorIdent),
+    #[error("{0} is shared and is not being accessed")]
+    NotAccessed(ResourceErrorIdent),
+    #[error(transparent)]
+    CreateTexture(#[from] CreateTextureError),
+    #[error(transparent)]
+    DestroyedResource(#[from] DestroyedResourceError),
+    #[error(transparent)]
+    Device(#[from] DeviceError),
+}
+
+impl WebGpuError for SharedTextureError {
+    fn webgpu_error_type(&self) -> ErrorType {
+        match self {
+            Self::CreateTexture(e) => e.webgpu_error_type(),
+            Self::Device(e) => e.webgpu_error_type(),
+            _ => ErrorType::Validation,
+        }
+    }
+}
+
+/// Native handle of a shared texture's memory.
+///
+/// `IoSurface` is borrowed from the texture. The caller owns the other handles.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum SharedTextureHandle {
+    /// An `IOSurfaceRef` (Metal, and Vulkan on Apple platforms).
+    IoSurface(NonNull<c_void>),
+}
+
+/// Native handle of a [`SharedFence`].
+///
+/// `MtlSharedEvent` is borrowed from the fence. The caller owns the other handles.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum SharedFenceHandle {
+    /// An `id<MTLSharedEvent>` (Metal, and Vulkan on Apple platforms).
+    MtlSharedEvent(NonNull<c_void>),
+}
+
+/// The fence value the submissions of an access wait for.
+type SharedWait = Option<(RawSharedFence, u64)>;
+
+#[derive(Debug)]
+pub(crate) struct SharedTextureState {
+    /// `Some` during an access.
+    access: Mutex<Option<SharedWait>>,
+}
+
+/// A fence of the backend that created it.
+#[derive(Clone, Debug)]
+enum RawSharedFence {
+    #[cfg(metal)]
+    Metal(hal::metal::SharedEvent),
+}
+
+fn hal_queue<Q: 'static>(queue: &Queue) -> Result<&Q, SharedTextureError> {
+    let raw = queue.raw().as_any().downcast_ref();
+    raw.ok_or(SharedTextureError::Unsupported)
+}
+
+fn hal_device<D: 'static>(device: &Device) -> Result<&D, SharedTextureError> {
+    let raw = device.raw().as_any().downcast_ref();
+    raw.ok_or(SharedTextureError::Unsupported)
+}
+
+impl RawSharedFence {
+    fn completed_value(&self) -> u64 {
+        match *self {
+            #[cfg(metal)]
+            Self::Metal(ref raw) => raw.signaled_value(),
+        }
+    }
+
+    /// Makes the next submission on `queue` wait until the fence reaches `value`.
+    fn stage_wait(&self, queue: &Queue, value: u64) -> Result<(), SharedTextureError> {
+        match *self {
+            #[cfg(metal)]
+            Self::Metal(ref raw) => raw.stage_wait(hal_queue(queue)?, value),
+        }
+        Ok(())
+    }
+
+    /// Makes the next submission on `queue` signal `value` once it completes.
+    fn stage_signal(&self, queue: &Queue, value: u64) -> Result<(), SharedTextureError> {
+        match *self {
+            #[cfg(metal)]
+            Self::Metal(ref raw) => raw.stage_signal(hal_queue(queue)?, value),
+        }
+        Ok(())
+    }
+}
+
+/// A timeline shared with other APIs, used to order accesses to shared textures.
+#[derive(Debug)]
+pub struct SharedFence {
+    device: Arc<Device>,
+    raw: RawSharedFence,
+}
+
+impl SharedFence {
+    /// The last value signaled on this fence.
+    pub fn completed_value(&self) -> u64 {
+        self.raw.completed_value()
+    }
+
+    /// See [`SharedFenceHandle`] for the ownership of the handle.
+    pub fn native_handle(&self) -> Result<SharedFenceHandle, SharedTextureError> {
+        match self.raw {
+            #[cfg(metal)]
+            RawSharedFence::Metal(ref raw) => Ok(SharedFenceHandle::MtlSharedEvent(raw.as_ptr())),
+        }
+    }
+}
+
+impl Device {
+    /// Whether this device can create shared textures.
+    pub fn supports_shared_textures(&self) -> bool {
+        self.shares_natively()
+    }
+
+    /// Whether this device can create shared fences.
+    pub fn supports_shared_fences(&self) -> bool {
+        self.shares_natively()
+    }
+
+    /// Whether the backend always supports sharing.
+    fn shares_natively(&self) -> bool {
+        #[cfg(metal)]
+        if hal_device::<hal::metal::Device>(self).is_ok() {
+            return true;
+        }
+        false
+    }
+
+    pub fn create_shared_texture(
+        self: &Arc<Self>,
+        desc: &TextureDescriptor,
+    ) -> Result<Arc<Texture>, SharedTextureError> {
+        use crate::LabelHelpers as _;
+
+        self.check_is_valid()?;
+        if !self.supports_shared_textures() {
+            return Err(SharedTextureError::Unsupported);
+        }
+        if desc.dimension != wgt::TextureDimension::D2
+            || desc.size.depth_or_array_layers != 1
+            || desc.mip_level_count != 1
+            || desc.sample_count != 1
+            || !desc.view_formats.is_empty()
+        {
+            return Err(SharedTextureError::InvalidDescriptor);
+        }
+        if !SHARED_TEXTURE_FORMATS.contains(&desc.format) {
+            return Err(SharedTextureError::UnsupportedFormat(desc.format));
+        }
+        let (format_features, _) = self.validate_texture_descriptor_inner(desc)?;
+
+        let hal_desc = hal::TextureDescriptor {
+            label: desc.label.to_hal(self.instance_flags),
+            size: desc.size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: desc.dimension,
+            format: desc.format,
+            usage: crate::conv::map_texture_usage_for_texture(desc, &format_features),
+            memory_flags: hal::MemoryFlags::empty(),
+            view_formats: alloc::vec::Vec::new(),
+            texture_binding_view_dimension: self.resolve_texture_binding_view_dimension(desc),
+        };
+        let raw = self.create_shared_hal_texture(&hal_desc)?;
+        let state = SharedTextureState {
+            access: Mutex::new(rank::TEXTURE_SHARED_ACCESS, None),
+        };
+        Ok(self.create_texture_from_hal_inner(
+            raw,
+            desc,
+            wgt::TextureUses::UNINITIALIZED,
+            true,
+            Some(state),
+        )?)
+    }
+
+    fn create_shared_hal_texture(
+        &self,
+        desc: &hal::TextureDescriptor,
+    ) -> Result<alloc::boxed::Box<dyn hal::DynTexture>, SharedTextureError> {
+        let oom = |e: hal::DeviceError| self.handle_hal_error_with_nonfatal_oom(e);
+
+        #[cfg(metal)]
+        if let Ok(raw_device) = hal_device::<hal::metal::Device>(self) {
+            // Command buffers must be gated per submission before any of them
+            // can use the texture, see `prepare_shared_use`.
+            let queue = self.get_queue().ok_or(DeviceError::Lost)?;
+            hal_queue::<hal::metal::Queue>(&queue)?.enable_strict_event_sync();
+            let raw = unsafe { raw_device.create_shared_texture(desc) }.map_err(oom)?;
+            return Ok(alloc::boxed::Box::new(raw));
+        }
+
+        Err(SharedTextureError::Unsupported)
+    }
+
+    pub fn create_shared_fence(self: &Arc<Self>) -> Result<Arc<SharedFence>, SharedTextureError> {
+        self.check_is_valid()?;
+        if !self.supports_shared_fences() {
+            return Err(SharedTextureError::Unsupported);
+        }
+        let raw = self.create_raw_shared_fence()?;
+        Ok(Arc::new(SharedFence {
+            device: self.clone(),
+            raw,
+        }))
+    }
+
+    fn create_raw_shared_fence(&self) -> Result<RawSharedFence, SharedTextureError> {
+        let error = |e: hal::DeviceError| self.handle_hal_error(e);
+
+        #[cfg(metal)]
+        if let Ok(raw_device) = hal_device::<hal::metal::Device>(self) {
+            let raw = raw_device.create_shared_event().map_err(error)?;
+            return Ok(RawSharedFence::Metal(raw));
+        }
+
+        Err(SharedTextureError::Unsupported)
+    }
+}
+
+impl Texture {
+    fn shared_state(&self) -> Result<&SharedTextureState, SharedTextureError> {
+        self.shared_access
+            .as_ref()
+            .ok_or_else(|| SharedTextureError::NotShared(self.error_ident()))
+    }
+
+    /// See [`SharedTextureHandle`] for the ownership of the handle.
+    pub fn shared_native_handle(&self) -> Result<SharedTextureHandle, SharedTextureError> {
+        use crate::resource::RawResourceAccess as _;
+
+        self.shared_state()?;
+        let guard = self.device.snatchable_lock.read();
+        let raw = self.try_raw(&guard)?.as_any();
+
+        #[cfg(metal)]
+        if let Some(raw) = raw.downcast_ref::<hal::metal::Texture>() {
+            let surface = raw.io_surface().ok_or(SharedTextureError::ExportFailed)?;
+            return Ok(SharedTextureHandle::IoSurface(surface));
+        }
+
+        Err(SharedTextureError::Unsupported)
+    }
+
+    /// Checks that the texture may be used now, and stages the wait of the
+    /// current access on `queue`.
+    ///
+    /// Must be called while holding the lock that orders the submission that
+    /// uses the texture.
+    pub(crate) fn prepare_shared_use(&self, queue: &Queue) -> Result<(), SharedTextureError> {
+        let Some(state) = &self.shared_access else {
+            return Ok(());
+        };
+        match *state.access.lock() {
+            None => Err(SharedTextureError::NotAccessed(self.error_ident())),
+            Some(None) => Ok(()),
+            Some(Some((ref fence, value))) => fence.stage_wait(queue, value),
+        }
+    }
+
+    /// Starts using the texture. Submissions that use it wait on the GPU until
+    /// `wait` is reached.
+    pub fn begin_shared_access(
+        &self,
+        wait: Option<(&SharedFence, u64)>,
+    ) -> Result<(), SharedTextureError> {
+        let state = self.shared_state()?;
+        if let Some((fence, _)) = wait {
+            self.same_device(&fence.device)?;
+        }
+        let mut access = state.access.lock();
+        if access.is_some() {
+            return Err(SharedTextureError::AlreadyAccessed(self.error_ident()));
+        }
+        *access = Some(wait.map(|(fence, value)| (fence.raw.clone(), value)));
+        Ok(())
+    }
+
+    /// Stops using the texture. `signal` is reached once every submission that
+    /// used the texture has completed.
+    pub fn end_shared_access(
+        self: &Arc<Self>,
+        queue: &Arc<Queue>,
+        signal: Option<(&SharedFence, u64)>,
+    ) -> Result<(), SharedTextureError> {
+        let state = self.shared_state()?;
+        self.same_device_as(queue.as_ref())?;
+        if let Some((fence, _)) = signal {
+            self.same_device(&fence.device)?;
+        }
+        if state.access.lock().take().is_none() {
+            return Err(SharedTextureError::NotAccessed(self.error_ident()));
+        }
+
+        if let Some((fence, value)) = signal {
+            fence.raw.stage_signal(queue, value)?;
+        }
+        // Submissions are executed in order, so this one signals after every
+        // submission that used the texture, including its pending writes.
+        queue.submit(&[]);
+        Ok(())
+    }
+}

@@ -161,6 +161,7 @@ define_lock_ranks! {
         TEXTURE_VIEWS,
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
+        TEXTURE_SHARED_ACCESS,
         COMMAND_BUFFER_DATA,
         BUFFER_MAP_STATE,
         BUFFER_POOL,
@@ -183,6 +184,7 @@ define_lock_ranks! {
         TLAS_REQUIRED_INTERSECTION_TYPES,
     }
     rank COMMAND_BUFFER_DATA "CommandBuffer::data" followed by {
+        TEXTURE_SHARED_ACCESS,
         BUFFER_MAP_STATE,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BLAS_COMPACTION_STATE,
@@ -192,6 +194,7 @@ define_lock_ranks! {
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
+        TEXTURE_SHARED_ACCESS,
         BUFFER_MAP_STATE,
         DEVICE_TRACKERS,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
@@ -255,6 +258,7 @@ define_lock_ranks! {
     rank TEXTURE_CLEAR_MODE "Texture::clear_mode" followed by { }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by { }
     rank TEXTURE_VIEWS "Texture::views" followed by { }
+    rank TEXTURE_SHARED_ACCESS "Texture::shared_access::access" followed by { }
     rank TLAS_MAX_INTERSECTION_IDX "Tlas::max_intersection_index" followed by { }
     rank TLAS_REQUIRED_INTERSECTION_TYPES "Tlas::required_intersection_types" followed by { }
 

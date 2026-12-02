@@ -1,6 +1,9 @@
 #[cfg(dxgi)]
 pub(super) mod dxgi;
 
+#[cfg(metal)]
+pub(super) mod io_surface;
+
 #[cfg(dxgi)]
 pub(super) mod dyn_lib;
 

@@ -230,6 +230,9 @@ objc2 = "0.6.3"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
 ] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -242,9 +245,15 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSRange",
     "NSString",
 ] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "IOSurfaceRef",
+    "objc2-core-foundation",
+] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
+    "objc2-io-surface",
     "MTLAllocation",
     "MTLBlitCommandEncoder",
     "MTLBlitPass",

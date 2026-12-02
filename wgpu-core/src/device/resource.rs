@@ -1616,11 +1616,16 @@ impl Device {
     ) -> (Arc<Texture>, Option<resource::CreateTextureError>) {
         profiling::scope!("Device::create_texture_from_hal");
 
-        let (texture, error) =
-            match self.create_texture_from_hal_inner(hal_texture, desc, initial_state, cleared) {
-                Ok(texture) => (texture, None),
-                Err(e) => (Texture::invalid(self, desc), Some(e)),
-            };
+        let (texture, error) = match self.create_texture_from_hal_inner(
+            hal_texture,
+            desc,
+            initial_state,
+            cleared,
+            None,
+        ) {
+            Ok(texture) => (texture, None),
+            Err(e) => (Texture::invalid(self, desc), Some(e)),
+        };
 
         // NB: Any change done through the raw texture handle will not be
         // recorded in the replay
@@ -1646,6 +1651,7 @@ impl Device {
         desc: &resource::TextureDescriptor,
         initial_state: wgt::TextureUses,
         cleared: bool,
+        shared: Option<super::shared_texture::SharedTextureState>,
     ) -> Result<Arc<Texture>, resource::CreateTextureError> {
         // Count the raw texture before validation so the error paths below can
         // hand it back through `destroy_texture`. Merely dropping a hal texture
@@ -1669,7 +1675,7 @@ impl Device {
             }
         };
 
-        let texture = Texture::new(
+        let mut texture = Texture::new(
             self,
             resource::TextureInner::Native { raw: hal_texture },
             conv::map_texture_usage(desc.usage, desc.format.into(), format_features.flags),
@@ -1679,6 +1685,7 @@ impl Device {
             !cleared, // inverted so it marks the tracker properly
             self.resolve_texture_binding_view_dimension(desc),
         );
+        texture.shared_access = shared;
 
         let texture = Arc::new(texture);
 
@@ -1834,7 +1841,7 @@ impl Device {
     /// `wgpu` extensions.
     ///
     /// [validating GPUTextureDescriptor]: https://www.w3.org/TR/webgpu/#abstract-opdef-validating-gputexturedescriptor
-    fn validate_texture_descriptor_inner(
+    pub(crate) fn validate_texture_descriptor_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
     ) -> Result<(wgt::TextureFormatFeatures, Vec<TextureFormat>), resource::CreateTextureError>
@@ -2155,7 +2162,7 @@ impl Device {
         Ok((format_features, hal_view_formats))
     }
 
-    fn resolve_texture_binding_view_dimension(
+    pub(crate) fn resolve_texture_binding_view_dimension(
         &self,
         desc: &resource::TextureDescriptor,
     ) -> Option<TextureViewDimension> {

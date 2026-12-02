@@ -14,7 +14,7 @@ use wgt::{
     AccelerationStructureFlags,
 };
 
-use super::{life::LifetimeTracker, Device};
+use super::{life::LifetimeTracker, shared_texture::SharedTextureError, Device};
 #[cfg(feature = "trace")]
 use crate::device::trace::{Action, IntoTrace};
 use crate::{
@@ -709,6 +709,8 @@ pub enum QueueWriteError {
     DestroyedResource(#[from] DestroyedResourceError),
     #[error(transparent)]
     InvalidResource(#[from] InvalidResourceError),
+    #[error(transparent)]
+    SharedTexture(#[from] SharedTextureError),
 }
 
 impl From<InvalidOrDestroyedResourceError> for QueueWriteError {
@@ -728,6 +730,7 @@ impl WebGpuError for QueueWriteError {
             Self::MemoryInitFailure(e) => e.webgpu_error_type(),
             Self::DestroyedResource(e) => e.webgpu_error_type(),
             Self::InvalidResource(e) => e.webgpu_error_type(),
+            Self::SharedTexture(e) => e.webgpu_error_type(),
         }
     }
 }
@@ -747,6 +750,8 @@ pub enum QueueSubmitError {
     CommandEncoder(#[from] CommandEncoderError),
     #[error(transparent)]
     ValidateAsActionsError(#[from] crate::ray_tracing::ValidateAsActionsError),
+    #[error(transparent)]
+    SharedTexture(#[from] SharedTextureError),
 }
 
 impl From<InvalidOrDestroyedResourceError> for QueueSubmitError {
@@ -765,6 +770,7 @@ impl WebGpuError for QueueSubmitError {
             Self::CommandEncoder(e) => e.webgpu_error_type(),
             Self::ValidateAsActionsError(e) => e.webgpu_error_type(),
             Self::InvalidResource(e) => e.webgpu_error_type(),
+            Self::SharedTexture(e) => e.webgpu_error_type(),
             Self::DestroyedResource(_) | Self::BufferStillMapped(_) => ErrorType::Validation,
         }
     }
@@ -1193,6 +1199,7 @@ impl Queue {
         }
 
         let mut pending_writes = self.pending_writes.lock();
+        dst.prepare_shared_use(self)?;
         let encoder = pending_writes.activate();
 
         // If the copy does not fully cover the layers, we need to initialize to
@@ -2295,6 +2302,7 @@ fn validate_command_buffer(
         {
             profiling::scope!("textures");
             for texture in cmd_buf_data.trackers.textures.used_resources() {
+                texture.prepare_shared_use(queue)?;
                 let should_extend = match texture.try_inner(snatch_guard)? {
                     TextureInner::Native { .. } => false,
                     TextureInner::Surface { .. } => {
