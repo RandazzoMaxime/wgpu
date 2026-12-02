@@ -12,7 +12,7 @@ use wgpu::*;
 use wgpu_test::{apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
 
 use super::{
-    assert_blocked, clear, copy_out, pattern, pattern_image, try_create, MAGENTA, ROW_BYTES, SIZE,
+    assert_blocked, clear, copy_out, descriptor, pattern, pattern_image, MAGENTA, ROW_BYTES, SIZE,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -45,7 +45,7 @@ fn params() -> TestParameters {
 }
 
 fn create(device: &Device, modifiers: &[u64]) -> Option<SharedTexture> {
-    let result = try_create(device, SharedMemory::DmaBuf { modifiers });
+    let result = device.create_shared_texture(&descriptor(SharedMemory::DmaBuf { modifiers }));
     match result {
         Ok(shared) => Some(shared),
         Err(SharedTextureError::Unsupported | SharedTextureError::UnsupportedFormat(_))

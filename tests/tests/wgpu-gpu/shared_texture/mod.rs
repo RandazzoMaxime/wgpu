@@ -6,15 +6,10 @@ mod apple;
 #[cfg(target_os = "linux")]
 mod dma_buf;
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-
 use wgpu::*;
 use wgpu_test::{
     apply, fail, gpu_test, image::ReadbackBuffers, valid, GpuTestConfiguration, GpuTestInitializer,
-    TestParameters, TestingContext,
+    TestParameters,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -40,11 +35,8 @@ fn params() -> TestParameters {
     ))
 }
 
-fn try_create(
-    device: &Device,
-    memory: SharedMemory<'_>,
-) -> Result<SharedTexture, SharedTextureError> {
-    device.create_shared_texture(&SharedTextureDescriptor {
+fn descriptor(memory: SharedMemory<'_>) -> SharedTextureDescriptor<'_> {
+    SharedTextureDescriptor {
         memory,
         label: Some("shared"),
         size: Extent3d {
@@ -54,11 +46,12 @@ fn try_create(
         },
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
-    })
+    }
 }
 
 fn create(device: &Device) -> SharedTexture {
-    try_create(device, SharedMemory::Native).unwrap()
+    let desc = descriptor(SharedMemory::Native);
+    device.create_shared_texture(&desc).unwrap()
 }
 
 /// Commands that copy `texture` to the returned buffers.
@@ -69,26 +62,48 @@ fn copy_out(device: &Device, texture: &Texture) -> (ReadbackBuffers, CommandBuff
     (readback, encoder.finish())
 }
 
-fn pattern(y: u32, x: u32) -> [u8; 4] {
-    [x as u8, y as u8, (x ^ y) as u8, 255]
-}
+/// What the simulated other users of the memory write and check.
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+mod other_user {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
-fn pattern_image() -> Vec<u8> {
-    let texels = (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| pattern(y, x)));
-    texels.flatten().collect()
-}
+    use wgpu::PollType;
+    use wgpu_test::TestingContext;
 
-/// Asserts that the work submitted so far stays blocked, and returns a flag
-/// set once it completes.
-fn assert_blocked(ctx: &TestingContext) -> Arc<AtomicBool> {
-    let done = Arc::new(AtomicBool::new(false));
-    let done_clone = done.clone();
-    ctx.queue
-        .on_submitted_work_done(move || done_clone.store(true, Ordering::SeqCst));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    ctx.device.poll(PollType::Poll).unwrap();
-    assert!(!done.load(Ordering::SeqCst), "the work did not wait");
-    done
+    use super::SIZE;
+
+    pub fn pattern(y: u32, x: u32) -> [u8; 4] {
+        [x as u8, y as u8, (x ^ y) as u8, 255]
+    }
+
+    pub fn pattern_image() -> Vec<u8> {
+        let texels = (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| pattern(y, x)));
+        texels.flatten().collect()
+    }
+
+    /// Asserts that the work submitted so far stays blocked, and returns a
+    /// flag set once it completes.
+    pub fn assert_blocked(ctx: &TestingContext) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_clone = done.clone();
+        ctx.queue
+            .on_submitted_work_done(move || done_clone.store(true, Ordering::SeqCst));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        ctx.device.poll(PollType::Poll).unwrap();
+        assert!(!done.load(Ordering::SeqCst), "the work did not wait");
+        done
+    }
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+use other_user::{assert_blocked, pattern, pattern_image};
+
+/// Closes a file descriptor that was exported to the caller.
+#[cfg(unix)]
+fn close(fd: i32) {
+    drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
 }
 
 fn clear(device: &Device, queue: &Queue, texture: &Texture, color: Color) {
@@ -261,8 +276,9 @@ static SHARED_TEXTURE_NATIVE_HANDLES: GpuTestConfiguration = GpuTestConfiguratio
     .run_sync(|ctx| {
         let shared = create(&ctx.device);
         let texture = shared.native_handle().unwrap();
+        #[cfg(unix)]
         if let SharedTextureHandle::VulkanOpaqueFd { fd, .. } = texture {
-            drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            close(fd);
         }
         if !ctx.device.supports_shared_fences() {
             eprintln!("The device cannot export fences, skipping the fence handle");
@@ -278,10 +294,7 @@ static SHARED_TEXTURE_NATIVE_HANDLES: GpuTestConfiguration = GpuTestConfiguratio
                 SharedFenceHandle::VulkanOpaqueFd(fence_fd),
             ) => {
                 assert!(fd >= 0 && fence_fd >= 0 && size >= (ROW_BYTES * SIZE) as u64);
-                // The caller owns exported file descriptors. `fd` is already closed.
-                drop(unsafe {
-                    <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fence_fd)
-                });
+                close(fence_fd);
             }
             (SharedTextureHandle::D3D12Resource(_), SharedFenceHandle::D3D12Fence(_))
             | (
