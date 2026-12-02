@@ -50,13 +50,13 @@ use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLArgumentBuffersTier,
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode, MTLDepthClipMode,
-    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType, MTLLanguageVersion, MTLLibrary,
-    MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder, MTLRenderPipelineState,
-    MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize,
-    MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
+    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLEvent, MTLIndexType, MTLLanguageVersion,
+    MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder,
+    MTLRenderPipelineState, MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState,
+    MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
-use wgpu_sync::{atomic, Condvar, Mutex, OnceCell, RwLock};
+use wgpu_sync::{atomic, Condvar, Mutex, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct Api;
@@ -524,7 +524,7 @@ impl Queue {
                 command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
                 pending_waits: Mutex::new(Vec::new()),
                 pending_signals: Mutex::new(Vec::new()),
-                relay: OnceCell::new(),
+                strict_event_sync: atomic::AtomicBool::new(false),
             }),
             timestamp_period,
             icb: None,
@@ -547,35 +547,21 @@ impl Queue {
     /// + compute + render) can race.
     ///
     /// When enabled, every [`crate::CommandEncoder::begin_encoding`]
-    /// pre-encodes a wait on an internal `MTLSharedEvent` at the start
-    /// of the new command buffer; every [`crate::Queue::submit`] then
-    /// signals that event after draining the staged external waits.
-    /// All command buffers since the previous submit are released in
-    /// lockstep once the foreign signals arrive, regardless of GPU
-    /// concurrency.
+    /// pre-encodes a wait on a new `MTLEvent` owned by that command
+    /// buffer. The [`crate::Queue::submit`] that submits the command buffer
+    /// signals its event after draining the staged external waits, so each
+    /// command buffer is gated by the waits staged for its own submission,
+    /// regardless of when it was encoded or of GPU concurrency.
     ///
-    /// Costs one extra `encodeWaitForEvent` per command buffer plus
-    /// one extra internal command buffer per submit on this queue.
-    /// Other queues are unaffected.
+    /// Costs one `MTLEvent` and one extra `encodeWaitForEvent` per command
+    /// buffer plus one extra internal command buffer per submit on this
+    /// queue. Other queues are unaffected.
     ///
-    /// Idempotent. Cannot be disabled - once enabled, the queue stays
-    /// in strict mode for its lifetime, since command buffers already
-    /// encoded would be stranded if the relay stopped firing.
+    /// Idempotent. Cannot be disabled.
     pub fn enable_strict_event_sync(&self) -> Result<(), crate::DeviceError> {
-        if self.shared.relay.get().is_some() {
-            return Ok(());
-        }
-        let event = self
-            .shared
-            .raw
-            .device()
-            .newSharedEvent()
-            .ok_or(crate::DeviceError::OutOfMemory)?;
-        let _ = self.shared.relay.set(Relay {
-            event,
-            next_release_value: atomic::AtomicU64::new(1),
-            commit_lock: Mutex::new(()),
-        });
+        self.shared
+            .strict_event_sync
+            .store(true, atomic::Ordering::Release);
         Ok(())
     }
 
@@ -586,9 +572,8 @@ impl Queue {
     /// By default the wait is encoded onto a dedicated internal command
     /// buffer committed before the submit's user CBs - best-effort under
     /// cross-CB GPU concurrency, see [`Self::enable_strict_event_sync`]
-    /// for strict gating. With strict mode enabled, the wait is chained
-    /// through an internal relay event that gates every user command
-    /// buffer encoded since the previous submit.
+    /// for strict gating. With strict mode enabled, the wait gates every
+    /// command buffer of that submit that was encoded in strict mode.
     ///
     /// Staging is queue-wide, not per-thread or per-submit: any
     /// `add_wait_event` call is consumed by whichever
@@ -638,25 +623,6 @@ impl Queue {
 
 type PendingEvents = Mutex<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
 
-/// Internal relay used by [`Queue::enable_strict_event_sync`] to chain
-/// staged waits across all CBs in a submit.
-///
-/// `begin_encoding` reads `next_release_value` and pre-encodes
-/// `encodeWaitForEvent(event, expected)` at the start of each CB.
-/// `submit` claims the value via `fetch_add`, encodes the foreign
-/// waits + `encodeSignalEvent(event, claimed)` on a wait CB, and
-/// commits it. `commit_lock` serializes the claim+commit pair so
-/// concurrent submits land their signals in monotonic *commit* order
-/// on the CPU. GPU-side execution of the resulting wait CBs may still
-/// reorder under concurrency; see the comment in `submit` for why
-/// that's harmless.
-#[derive(Debug)]
-struct Relay {
-    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    next_release_value: atomic::AtomicU64,
-    commit_lock: Mutex<()>,
-}
-
 #[derive(Debug)]
 pub struct QueueShared {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -670,7 +636,7 @@ pub struct QueueShared {
     command_buffer_created_not_submitted: atomic::AtomicUsize,
     pending_waits: PendingEvents,
     pending_signals: PendingEvents,
-    relay: OnceCell<Relay>,
+    strict_event_sync: atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -737,33 +703,13 @@ impl crate::Queue for Queue {
         }
         autoreleasepool(|_| {
             // Drain caller-staged waits onto a dedicated command buffer
-            // committed before the user CBs.
-            //
-            // When strict event sync is enabled, this CB also signals
-            // the relay event to release every user CB encoded since
-            // the previous submit (see `Queue::enable_strict_event_sync`).
-            // The `commit_lock` is held across `fetch_add` + `commit` so
-            // concurrent submits land their relay signals in monotonic
-            // *commit* order on the CPU side; otherwise a later-claimed
-            // signal could commit first and the subsequent backward
-            // signal would temporarily regress the relay's signaledValue.
-            //
-            // GPU-side ordering across independent wait CBs remains
-            // best-effort: Metal may run them in parallel, so a wait CB
-            // with foreign waits can fire its signal after a later
-            // submit's wait-free signal. CBs already released stay
-            // released (`MTLSharedEvent` waits are `>=`), and future
-            // submits' signals catch the value back up, so the regression
-            // is harmless - but users wanting strict GPU-side ordering
-            // across concurrent submits must serialize submits themselves.
-            //
-            // Without strict mode, we only emit a wait CB when there are
-            // pending waits - keeps the common-case submit overhead-free.
+            // committed before the user CBs. It then releases the gate of
+            // every user CB encoded in strict mode, see
+            // `Queue::enable_strict_event_sync`.
             {
-                let relay = self.shared.relay.get();
                 let mut waits = self.shared.pending_waits.lock();
-                if relay.is_some() || !waits.is_empty() {
-                    let _commit_guard = relay.map(|r| r.commit_lock.lock());
+                let gated = command_buffers.iter().any(|cb| cb.gate.is_some());
+                if gated || !waits.is_empty() {
                     // We do not bother adjusting `command_buffer_created_not_submitted`
                     // because we immediately commit this buffer.
                     let wait_cb = self
@@ -775,11 +721,8 @@ impl crate::Queue for Queue {
                     for (event, value) in waits.drain(..) {
                         wait_cb.encodeWaitForEvent_value(event.as_ref(), value);
                     }
-                    if let Some(relay) = relay {
-                        let release = relay
-                            .next_release_value
-                            .fetch_add(1, atomic::Ordering::AcqRel);
-                        wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
+                    for gate in command_buffers.iter().filter_map(|cb| cb.gate.as_ref()) {
+                        wait_cb.encodeSignalEvent_value(gate, 1);
                     }
                     wait_cb.commit();
                 }
@@ -925,6 +868,13 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// The `IOSurfaceRef` backing this texture, valid while `self` is alive.
+    pub fn io_surface(&self) -> Option<NonNull<core::ffi::c_void>> {
+        self.raw
+            .iosurface()
+            .map(|surface| NonNull::from(&*surface).cast())
+    }
+
     /// Panics if called on a multi-plane texture
     pub fn raw_handle(&self) -> &ProtocolObject<dyn MTLTexture> {
         if self.plane1.is_some() {
@@ -1355,6 +1305,32 @@ impl Fence {
     }
 }
 
+/// An `MTLSharedEvent` that can be shared with other APIs.
+#[derive(Clone, Debug)]
+pub struct SharedEvent(Retained<ProtocolObject<dyn MTLSharedEvent>>);
+
+unsafe impl Send for SharedEvent {}
+unsafe impl Sync for SharedEvent {}
+
+impl SharedEvent {
+    pub fn raw(&self) -> &ProtocolObject<dyn MTLSharedEvent> {
+        &self.0
+    }
+
+    pub fn retained(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
+        self.0.clone()
+    }
+
+    pub fn signaled_value(&self) -> u64 {
+        self.0.signaledValue()
+    }
+
+    /// The `id<MTLSharedEvent>`, valid while `self` is alive.
+    pub fn as_ptr(&self) -> NonNull<core::ffi::c_void> {
+        NonNull::from(&*self.0).cast()
+    }
+}
+
 struct IndexState {
     buffer_ptr: NonNull<ProtocolObject<dyn MTLBuffer>>,
     offset: wgt::BufferAddress,
@@ -1420,6 +1396,7 @@ pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    gate: Option<Retained<ProtocolObject<dyn MTLEvent>>>,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,
@@ -1451,6 +1428,8 @@ unsafe impl Sync for CommandEncoder {}
 #[derive(Debug)]
 pub struct CommandBuffer {
     raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// Event the command buffer waits on before running, in strict event sync mode.
+    gate: Option<Retained<ProtocolObject<dyn MTLEvent>>>,
     queue_shared: Arc<QueueShared>,
     /// Keeps ICBs and their argument buffers alive for the lifetime of this
     /// command buffer even when Metal is not retaining encoded references.

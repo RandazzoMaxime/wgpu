@@ -467,6 +467,77 @@ impl super::Device {
         }
     }
 
+    /// Returns the `IOSurface` pixel format and bytes per element used for
+    /// shared textures of `format`, or `None` if `format` cannot be shared.
+    pub fn shared_texture_format(format: wgt::TextureFormat) -> Option<(u32, usize)> {
+        crate::auxil::io_surface::shared_texture_format(format)
+    }
+
+    /// Creates a 2D texture whose storage is a new `IOSurface`.
+    ///
+    /// The `IOSurface` can be retrieved with `texture.raw_handle().iosurface()`.
+    ///
+    /// # Safety
+    ///
+    /// - `desc` must describe a 2D texture with one mip level, one layer and
+    ///   one sample, with a format accepted by [`Self::shared_texture_format`].
+    /// - `desc.size` must be within the device limits.
+    pub unsafe fn create_shared_texture(
+        &self,
+        desc: &crate::TextureDescriptor,
+    ) -> DeviceResult<super::Texture> {
+        let (width, height) = (desc.size.width as usize, desc.size.height as usize);
+        let surface =
+            crate::auxil::io_surface::create(desc.format, desc.size.width, desc.size.height)?;
+
+        let raw = autoreleasepool(|_| -> DeviceResult<_> {
+            let descriptor = MTLTextureDescriptor::new();
+            descriptor.setTextureType(MTLTextureType::Type2D);
+            unsafe { descriptor.setWidth(width) };
+            unsafe { descriptor.setHeight(height) };
+            descriptor.setPixelFormat(
+                self.shared
+                    .private_texture_format_caps
+                    .map_format(desc.format),
+            );
+            descriptor.setUsage(conv::map_texture_usage(desc.format, desc.usage));
+            descriptor.setStorageMode(if self.shared.device.hasUnifiedMemory() {
+                MTLStorageMode::Shared
+            } else {
+                MTLStorageMode::Managed
+            });
+            let raw = self
+                .shared
+                .device
+                .newTextureWithDescriptor_iosurface_plane(&descriptor, &surface, 0)
+                .ok_or(crate::DeviceError::OutOfMemory)?;
+            if let Some(label) = desc.label {
+                raw.setLabel(Some(&NSString::from_str(label)));
+            }
+            Ok(raw)
+        })?;
+
+        Ok(super::Texture {
+            raw_type: raw.textureType(),
+            raw,
+            plane1: None,
+            format: desc.format,
+            mip_levels: 1,
+            array_layers: 1,
+            copy_size: desc.copy_extent(),
+            _drop_guard: None,
+        })
+    }
+
+    /// Creates an `MTLSharedEvent` for synchronizing with other APIs.
+    pub fn create_shared_event(&self) -> DeviceResult<super::SharedEvent> {
+        self.shared
+            .device
+            .newSharedEvent()
+            .map(super::SharedEvent)
+            .ok_or(crate::DeviceError::OutOfMemory)
+    }
+
     pub unsafe fn device_from_raw(
         raw: Retained<ProtocolObject<dyn MTLDevice>>,
         features: wgt::Features,
@@ -967,6 +1038,7 @@ impl crate::Device for super::Device {
             shared: Arc::clone(&self.shared),
             queue_shared: Arc::clone(&desc.queue.shared),
             raw_cmd_buf: None,
+            gate: None,
             state: super::CommandState::default(),
             temp: super::Temp::default(),
             counters: Arc::clone(&self.counters),

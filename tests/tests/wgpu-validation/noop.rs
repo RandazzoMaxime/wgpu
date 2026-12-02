@@ -131,3 +131,27 @@ fn draw_indirect_with_indirect_validation() {
     queue.submit([encoder.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 }
+
+#[test]
+fn shared_textures_are_unsupported() {
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    assert!(!device.supports_shared_textures());
+    assert!(matches!(
+        device.create_shared_fence(),
+        Err(wgpu::SharedTextureError::Unsupported)
+    ));
+    assert!(matches!(
+        device.create_shared_texture(&wgpu::SharedTextureDescriptor {
+            memory: Default::default(),
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC,
+        }),
+        Err(wgpu::SharedTextureError::Unsupported)
+    ));
+}

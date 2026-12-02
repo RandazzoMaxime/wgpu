@@ -14,7 +14,7 @@ use wgt::{
     AccelerationStructureFlags,
 };
 
-use super::{life::LifetimeTracker, Device};
+use super::{life::LifetimeTracker, shared_texture::SharedTextureError, Device};
 #[cfg(feature = "trace")]
 use crate::device::trace::{Action, IntoTrace};
 use crate::{
@@ -118,6 +118,50 @@ impl Queue {
     #[track_caller]
     pub(crate) fn lock_life<'a>(&'a self) -> MutexGuard<'a, LifetimeTracker> {
         self.life_tracker.lock()
+    }
+
+    /// Transitions a shared texture to `PRESENT`, which releases it to the
+    /// other users of its memory, and submits.
+    ///
+    /// `before_submit` runs once the submission is ordered after every
+    /// previous one, to stage the waits and signals of the submission.
+    pub(crate) fn release_shared_texture<T>(
+        &self,
+        texture: &Arc<Texture>,
+        before_submit: impl FnOnce() -> Result<T, SharedTextureError>,
+    ) -> Result<(T, SubmissionIndex), SharedTextureError> {
+        let snatch_guard = self.device.snatchable_lock.read();
+        let submission = self.allocate_submission(snatch_guard)?;
+        let index = submission.index;
+        let mut pending_writes = self.pending_writes.lock();
+
+        let pending: Vec<track::PendingTransition<wgt::TextureUses>> = self
+            .device
+            .trackers
+            .lock()
+            .textures
+            .set_single(
+                texture,
+                texture.full_range.clone(),
+                wgt::TextureUses::PRESENT,
+            )
+            .collect();
+        if !pending.is_empty() {
+            let raw_texture = texture.try_raw(&submission.snatch_guard)?;
+            let barriers: Vec<hal::TextureBarrier<'_, dyn hal::DynTexture>> = pending
+                .into_iter()
+                .map(|pt| pt.into_hal(raw_texture))
+                .collect();
+            let encoder = pending_writes.activate();
+            // SAFETY: the encoder is recording, and the texture is kept alive
+            // by `PendingWrites`.
+            unsafe { encoder.transition_textures(&barriers) };
+            pending_writes.insert_texture(texture);
+        }
+
+        let staged = before_submit()?;
+        submission.submit(pending_writes)?;
+        Ok((staged, index))
     }
 
     /// Ensure the surface texture is in the PRESENT state, clearing it if it was never rendered to.
@@ -709,6 +753,8 @@ pub enum QueueWriteError {
     DestroyedResource(#[from] DestroyedResourceError),
     #[error(transparent)]
     InvalidResource(#[from] InvalidResourceError),
+    #[error(transparent)]
+    SharedTexture(#[from] SharedTextureError),
 }
 
 impl From<InvalidOrDestroyedResourceError> for QueueWriteError {
@@ -728,6 +774,7 @@ impl WebGpuError for QueueWriteError {
             Self::MemoryInitFailure(e) => e.webgpu_error_type(),
             Self::DestroyedResource(e) => e.webgpu_error_type(),
             Self::InvalidResource(e) => e.webgpu_error_type(),
+            Self::SharedTexture(e) => e.webgpu_error_type(),
         }
     }
 }
@@ -747,6 +794,8 @@ pub enum QueueSubmitError {
     CommandEncoder(#[from] CommandEncoderError),
     #[error(transparent)]
     ValidateAsActionsError(#[from] crate::ray_tracing::ValidateAsActionsError),
+    #[error(transparent)]
+    SharedTexture(#[from] SharedTextureError),
 }
 
 impl From<InvalidOrDestroyedResourceError> for QueueSubmitError {
@@ -765,6 +814,7 @@ impl WebGpuError for QueueSubmitError {
             Self::CommandEncoder(e) => e.webgpu_error_type(),
             Self::ValidateAsActionsError(e) => e.webgpu_error_type(),
             Self::InvalidResource(e) => e.webgpu_error_type(),
+            Self::SharedTexture(e) => e.webgpu_error_type(),
             Self::DestroyedResource(_) | Self::BufferStillMapped(_) => ErrorType::Validation,
         }
     }
@@ -1193,6 +1243,7 @@ impl Queue {
         }
 
         let mut pending_writes = self.pending_writes.lock();
+        dst.prepare_shared_use(self)?;
         let encoder = pending_writes.activate();
 
         // If the copy does not fully cover the layers, we need to initialize to
@@ -2295,6 +2346,7 @@ fn validate_command_buffer(
         {
             profiling::scope!("textures");
             for texture in cmd_buf_data.trackers.textures.used_resources() {
+                texture.prepare_shared_use(queue)?;
                 let should_extend = match texture.try_inner(snatch_guard)? {
                     TextureInner::Native { .. } => false,
                     TextureInner::Surface { .. } => {

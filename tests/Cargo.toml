@@ -124,6 +124,14 @@ web-sys = { workspace = true, features = [
 # Cargo-metadata doesn't compile on wasm due to old cargo-util-schemas dependency.
 cargo_metadata.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+wgpu = { workspace = true, features = ["vulkan-portability"] }
+objc2.workspace = true
+objc2-io-surface = { workspace = true, features = ["IOSurfaceTypes", "libc"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",

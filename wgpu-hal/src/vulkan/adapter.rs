@@ -1537,6 +1537,24 @@ impl PhysicalDeviceProperties {
             extensions.push(ext::external_memory_dma_buf::NAME);
         }
 
+        // Optional `VK_EXT_queue_family_foreign`
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if self.supports_extension(ext::queue_family_foreign::NAME) {
+            extensions.push(ext::queue_family_foreign::NAME);
+        }
+
+        // Optional `VK_KHR_external_semaphore_fd`
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if self.supports_extension(khr::external_semaphore_fd::NAME) {
+            extensions.push(khr::external_semaphore_fd::NAME);
+        }
+
+        // Optional `VK_EXT_metal_objects`
+        #[cfg(target_vendor = "apple")]
+        if self.supports_extension(ext::metal_objects::NAME) {
+            extensions.push(ext::metal_objects::NAME);
+        }
+
         // Optional `VK_EXT_image_drm_format_modifier`
         if self.supports_extension(ext::image_drm_format_modifier::NAME) {
             extensions.push(ext::image_drm_format_modifier::NAME);
@@ -2941,6 +2959,32 @@ impl super::Adapter {
         } else {
             None
         };
+        let image_drm_format_modifier_fn =
+            if enabled_extensions.contains(&ext::image_drm_format_modifier::NAME) {
+                Some(ext::image_drm_format_modifier::Device::new(
+                    &self.instance.raw,
+                    &raw_device,
+                ))
+            } else {
+                None
+            };
+        let external_semaphore_fd_fn =
+            if enabled_extensions.contains(&khr::external_semaphore_fd::NAME) {
+                Some(khr::external_semaphore_fd::Device::new(
+                    &self.instance.raw,
+                    &raw_device,
+                ))
+            } else {
+                None
+            };
+        let metal_objects_fn = if enabled_extensions.contains(&ext::metal_objects::NAME) {
+            Some(ext::metal_objects::Device::new(
+                &self.instance.raw,
+                &raw_device,
+            ))
+        } else {
+            None
+        };
         let external_memory_fd_fn = if enabled_extensions.contains(&khr::external_memory_fd::NAME) {
             Some(khr::external_memory_fd::Device::new(
                 &self.instance.raw,
@@ -3241,6 +3285,9 @@ impl super::Adapter {
                 external_memory_fd: external_memory_fd_fn,
                 external_memory_win32: external_memory_win32_fn,
                 external_semaphore_win32: external_semaphore_win32_fn,
+                metal_objects: metal_objects_fn,
+                external_semaphore_fd: external_semaphore_fd_fn,
+                image_drm_format_modifier: image_drm_format_modifier_fn,
             },
             pipeline_cache_validation_key,
             vendor_id: self.phd_capabilities.properties.vendor_id,
@@ -3271,6 +3318,7 @@ impl super::Adapter {
             signal_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Signal)),
             wait_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Wait)),
             next_submit_chain: Mutex::new(None),
+            owned_semaphores: Mutex::new(Default::default()),
         };
 
         let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);

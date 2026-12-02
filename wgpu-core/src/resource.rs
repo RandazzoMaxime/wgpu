@@ -1852,6 +1852,8 @@ pub struct Texture {
     // Bind groups that reference this texture. May contain duplicates.
     pub(crate) bind_groups: Mutex<WeakVec<BindGroup>>,
     pub(crate) texture_binding_view_dimension: Option<wgt::TextureViewDimension>,
+    /// `Some` for shared textures.
+    pub(crate) shared_access: Option<crate::device::shared_texture::SharedTextureState>,
 }
 
 impl Texture {
@@ -1890,6 +1892,7 @@ impl Texture {
             views: Mutex::new(rank::TEXTURE_VIEWS, WeakVec::new()),
             bind_groups: Mutex::new(rank::TEXTURE_BIND_GROUPS, WeakVec::new()),
             texture_binding_view_dimension,
+            shared_access: None,
         }
     }
 
@@ -1916,6 +1919,7 @@ impl Texture {
             views: Mutex::new(rank::TEXTURE_VIEWS, WeakVec::new()),
             bind_groups: Mutex::new(rank::TEXTURE_BIND_GROUPS, WeakVec::new()),
             texture_binding_view_dimension: None,
+            shared_access: None,
         })
     }
 

@@ -48,6 +48,8 @@ mod render_pass;
 mod render_pipeline;
 mod sampler;
 mod shader_module;
+#[cfg(wgpu_core)]
+mod shared_texture;
 mod surface;
 mod surface_texture;
 mod texture;
@@ -80,6 +82,8 @@ pub use render_pass::*;
 pub use render_pipeline::*;
 pub use sampler::*;
 pub use shader_module::*;
+#[cfg(wgpu_core)]
+pub use shared_texture::*;
 pub use surface::*;
 pub use surface_texture::*;
 pub use texture::*;

@@ -86,8 +86,11 @@ mod instance;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
+mod shared;
 mod suballocation;
 mod view;
+
+pub use shared::SharedFence;
 
 use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
 use core::{ffi, fmt, ops::Deref};
