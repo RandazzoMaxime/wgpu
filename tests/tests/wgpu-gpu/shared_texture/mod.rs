@@ -27,7 +27,7 @@ const ROW_BYTES: u32 = SIZE * 4;
 
 fn params() -> TestParameters {
     TestParameters::default().skip(wgpu_test::FailureCase::backend(
-        !(Backends::METAL | Backends::VULKAN),
+        !(Backends::METAL | Backends::VULKAN | Backends::DX12),
     ))
 }
 
@@ -219,7 +219,7 @@ static SHARED_TEXTURE_INVALID: GpuTestConfiguration = GpuTestConfiguration::new(
 static SHARED_TEXTURE_UNSUPPORTED: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default().skip(wgpu_test::FailureCase::backend(
-            Backends::METAL | Backends::VULKAN,
+            Backends::METAL | Backends::VULKAN | Backends::DX12,
         )),
     )
     .run_sync(|ctx| {
@@ -284,7 +284,8 @@ static SHARED_TEXTURE_NATIVE_HANDLES: GpuTestConfiguration = GpuTestConfiguratio
                 assert!(fd >= 0 && fence_fd >= 0 && size >= (ROW_BYTES * SIZE) as u64);
                 close(fence_fd);
             }
-            (
+            (SharedTextureHandle::D3D12Resource(_), SharedFenceHandle::D3D12Fence(_))
+            | (
                 SharedTextureHandle::VulkanOpaqueWin32 { .. },
                 SharedFenceHandle::VulkanOpaqueWin32(_),
             ) => {}

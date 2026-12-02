@@ -137,7 +137,7 @@ impl SharedFence {
 impl Device {
     /// Whether [`Self::create_shared_texture`] is supported.
     ///
-    /// It is on Metal, and on Vulkan when the driver can export memory.
+    /// It is on Metal, on DX12, and on Vulkan when the driver can export memory.
     pub fn supports_shared_textures(&self) -> bool {
         self.inner
             .as_core_opt()
@@ -146,8 +146,8 @@ impl Device {
 
     /// Whether [`Self::create_shared_fence`] is supported.
     ///
-    /// It is on Metal, and on Vulkan when the driver can export timeline
-    /// semaphores.
+    /// It is on Metal, on DX12, and on Vulkan when the driver can export
+    /// timeline semaphores.
     pub fn supports_shared_fences(&self) -> bool {
         self.inner
             .as_core_opt()

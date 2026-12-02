@@ -72,6 +72,8 @@ impl WebGpuError for SharedTextureError {
 pub enum SharedTextureHandle {
     /// An `IOSurfaceRef` (Metal, and Vulkan on Apple platforms).
     IoSurface(NonNull<c_void>),
+    /// An NT handle to an `ID3D12Resource` (DX12).
+    D3D12Resource(NonNull<c_void>),
     /// An `OPAQUE_FD` file descriptor and the size of its allocation (Vulkan).
     VulkanOpaqueFd { fd: i32, size: u64 },
     /// An `OPAQUE_WIN32` NT handle and the size of its allocation (Vulkan).
@@ -86,6 +88,8 @@ pub enum SharedTextureHandle {
 pub enum SharedFenceHandle {
     /// An `id<MTLSharedEvent>` (Metal, and Vulkan on Apple platforms).
     MtlSharedEvent(NonNull<c_void>),
+    /// An NT handle to an `ID3D12Fence` (DX12).
+    D3D12Fence(NonNull<c_void>),
     /// An `OPAQUE_FD` file descriptor to a timeline semaphore (Vulkan).
     VulkanOpaqueFd(i32),
     /// An `OPAQUE_WIN32` NT handle to a timeline semaphore (Vulkan).
@@ -108,6 +112,8 @@ enum RawSharedFence {
     Metal(hal::metal::SharedEvent),
     #[cfg(vulkan)]
     Vulkan(Arc<hal::vulkan::SharedSemaphore>),
+    #[cfg(dx12)]
+    Dx12(Arc<hal::dx12::SharedFence>),
 }
 
 fn hal_queue<Q: 'static>(queue: &Queue) -> Result<&Q, SharedTextureError> {
@@ -120,7 +126,7 @@ fn hal_device<D: 'static>(device: &Device) -> Result<&D, SharedTextureError> {
     raw.ok_or(SharedTextureError::Unsupported)
 }
 
-#[cfg(vulkan)]
+#[cfg(any(vulkan, dx12))]
 fn handle(raw: *mut c_void) -> Result<NonNull<c_void>, SharedTextureError> {
     NonNull::new(raw).ok_or(SharedTextureError::ExportFailed)
 }
@@ -132,6 +138,8 @@ impl RawSharedFence {
             Self::Metal(ref raw) => raw.signaled_value(),
             #[cfg(vulkan)]
             Self::Vulkan(ref raw) => raw.signaled_value().unwrap_or(0),
+            #[cfg(dx12)]
+            Self::Dx12(ref raw) => raw.signaled_value(),
         }
     }
 
@@ -142,6 +150,8 @@ impl RawSharedFence {
             Self::Metal(ref raw) => raw.stage_wait(hal_queue(queue)?, value),
             #[cfg(vulkan)]
             Self::Vulkan(ref raw) => raw.stage_wait(hal_queue(queue)?, value),
+            #[cfg(dx12)]
+            Self::Dx12(ref raw) => raw.stage_wait(hal_queue(queue)?, value),
         }
         Ok(())
     }
@@ -153,6 +163,8 @@ impl RawSharedFence {
             Self::Metal(ref raw) => raw.stage_signal(hal_queue(queue)?, value),
             #[cfg(vulkan)]
             Self::Vulkan(ref raw) => raw.stage_signal(hal_queue(queue)?, value),
+            #[cfg(dx12)]
+            Self::Dx12(ref raw) => raw.stage_signal(hal_queue(queue)?, value),
         }
         Ok(())
     }
@@ -189,6 +201,12 @@ impl SharedFence {
                     },
                 )
             }
+            #[cfg(dx12)]
+            RawSharedFence::Dx12(ref raw) => hal_device::<hal::dx12::Device>(&self.device)?
+                .export_fence_handle(raw)
+                .map_err(|_| SharedTextureError::ExportFailed)
+                .and_then(|raw| handle(raw.0))
+                .map(SharedFenceHandle::D3D12Fence),
         }
     }
 }
@@ -216,6 +234,10 @@ impl Device {
     fn shares_natively(&self) -> bool {
         #[cfg(metal)]
         if hal_device::<hal::metal::Device>(self).is_ok() {
+            return true;
+        }
+        #[cfg(dx12)]
+        if hal_device::<hal::dx12::Device>(self).is_ok() {
             return true;
         }
         false
@@ -292,6 +314,12 @@ impl Device {
             return Ok(alloc::boxed::Box::new(raw));
         }
 
+        #[cfg(dx12)]
+        if let Ok(raw_device) = hal_device::<hal::dx12::Device>(self) {
+            let raw = unsafe { raw_device.create_shared_texture(desc) }.map_err(oom)?;
+            return Ok(alloc::boxed::Box::new(raw));
+        }
+
         Err(SharedTextureError::Unsupported)
     }
 
@@ -320,6 +348,12 @@ impl Device {
         if let Ok(raw_device) = hal_device::<hal::vulkan::Device>(self) {
             let raw = unsafe { raw_device.create_shared_semaphore() }.map_err(error)?;
             return Ok(RawSharedFence::Vulkan(Arc::new(raw)));
+        }
+
+        #[cfg(dx12)]
+        if let Ok(raw_device) = hal_device::<hal::dx12::Device>(self) {
+            let raw = raw_device.create_shared_fence().map_err(error)?;
+            return Ok(RawSharedFence::Dx12(Arc::new(raw)));
         }
 
         Err(SharedTextureError::Unsupported)
@@ -364,6 +398,15 @@ impl Texture {
                     }
                 },
             );
+        }
+
+        #[cfg(dx12)]
+        if let Some(raw) = raw.downcast_ref::<hal::dx12::Texture>() {
+            return hal_device::<hal::dx12::Device>(&self.device)?
+                .export_texture_handle(raw)
+                .map_err(|_| SharedTextureError::ExportFailed)
+                .and_then(|raw| handle(raw.0))
+                .map(SharedTextureHandle::D3D12Resource);
         }
 
         Err(SharedTextureError::Unsupported)
