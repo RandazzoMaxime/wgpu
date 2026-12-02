@@ -9,7 +9,6 @@ fn main() {
             )
         ) },
         dx12: { all(target_os = "windows", feature = "dx12") },
-        dma_buf: { all(feature = "vulkan", any(target_os = "linux", target_os = "android")) },
         webgl: { all(target_family = "wasm", not(target_os = "emscripten"), feature = "webgl") },
         gles: { any(
             all(windows_linux_android, feature = "gles"), // Regular GLES

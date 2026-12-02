@@ -21,10 +21,6 @@ unsafe impl Send for SharedFence {}
 unsafe impl Sync for SharedFence {}
 
 impl SharedFence {
-    pub fn raw(&self) -> &Direct3D12::ID3D12Fence {
-        &self.raw
-    }
-
     pub fn signaled_value(&self) -> u64 {
         unsafe { self.raw.GetCompletedValue() }
     }

@@ -1037,6 +1037,8 @@ pub struct Texture {
     identity: ResourceIdentity<vk::Image>,
     /// What a transition of this texture to `TextureUses::PRESENT` does.
     present_transition: PresentTransition,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    dma_buf: Option<DmaBuf>,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -1474,6 +1476,21 @@ pub struct FencePool {
 
 impl crate::DynFence for Fence {}
 
+/// The current value of the timeline semaphore `raw`.
+unsafe fn timeline_semaphore_value(
+    device: &ash::Device,
+    extension: Option<&ExtensionFn<khr::timeline_semaphore::Device>>,
+    raw: vk::Semaphore,
+) -> Result<u64, crate::DeviceError> {
+    unsafe {
+        match *extension.unwrap() {
+            ExtensionFn::Extension(ref ext) => ext.get_semaphore_counter_value(raw),
+            ExtensionFn::Promoted => device.get_semaphore_counter_value(raw),
+        }
+    }
+    .map_err(map_host_device_oom_and_lost_err)
+}
+
 impl Fence {
     /// Return the highest [`FenceValue`] among the signalled fences in `active`.
     ///
@@ -1514,14 +1531,7 @@ impl Fence {
     ) -> Result<crate::FenceValue, crate::DeviceError> {
         match *self {
             Self::TimelineSemaphore(raw) => unsafe {
-                Ok(match *extension.unwrap() {
-                    ExtensionFn::Extension(ref ext) => ext
-                        .get_semaphore_counter_value(raw)
-                        .map_err(map_host_device_oom_and_lost_err)?,
-                    ExtensionFn::Promoted => device
-                        .get_semaphore_counter_value(raw)
-                        .map_err(map_host_device_oom_and_lost_err)?,
-                })
+                timeline_semaphore_value(device, extension, raw)
             },
             Self::FencePool(ref pool) => {
                 let FencePool {
@@ -1595,17 +1605,6 @@ impl crate::Queue for Queue {
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         let mut fence_raw = vk::Fence::null();
-
-        {
-            let mut owned = self.owned_semaphores.lock();
-            if owned.has_retired() {
-                let latest = signal_fence.get_latest(
-                    &self.device.raw,
-                    self.device.extension_fns.timeline_semaphore.as_ref(),
-                )?;
-                unsafe { owned.destroy_completed(&self.device.raw, latest) };
-            }
-        }
 
         let mut wait_semaphores = SemaphoreList::new(SemaphoreListMode::Wait);
         let mut signal_semaphores = SemaphoreList::new(SemaphoreListMode::Signal);
@@ -1734,9 +1733,16 @@ impl crate::Queue for Queue {
                 .queue_submit(self.raw, &[vk_info], fence_raw)
                 .map_err(map_host_device_oom_and_lost_err)?
         };
-        self.owned_semaphores
-            .lock()
-            .submitted(&self.device, signal_value);
+
+        let mut owned = self.owned_semaphores.lock();
+        if owned.has_retired() {
+            let latest = signal_fence.get_latest(
+                &self.device.raw,
+                self.device.extension_fns.timeline_semaphore.as_ref(),
+            )?;
+            unsafe { owned.destroy_completed(&self.device.raw, latest) };
+        }
+        owned.submitted(signal_value);
         Ok(())
     }
 

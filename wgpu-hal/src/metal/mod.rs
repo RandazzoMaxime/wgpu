@@ -548,21 +548,17 @@ impl Queue {
     ///
     /// When enabled, every [`crate::CommandEncoder::begin_encoding`]
     /// pre-encodes a wait on a new `MTLEvent` owned by that command
-    /// buffer. The [`crate::Queue::submit`] that submits the command buffer
-    /// signals its event after draining the staged external waits, so each
-    /// command buffer is gated by the waits staged for its own submission,
-    /// regardless of when it was encoded or of GPU concurrency.
+    /// buffer, which the [`crate::Queue::submit`] of that command buffer
+    /// signals after draining the staged external waits.
     ///
-    /// Costs one `MTLEvent` and one extra `encodeWaitForEvent` per command
-    /// buffer plus one extra internal command buffer per submit on this
-    /// queue. Other queues are unaffected.
+    /// Costs one `MTLEvent` per command buffer plus one extra internal
+    /// command buffer per submit on this queue. Other queues are unaffected.
     ///
     /// Idempotent. Cannot be disabled.
-    pub fn enable_strict_event_sync(&self) -> Result<(), crate::DeviceError> {
+    pub fn enable_strict_event_sync(&self) {
         self.shared
             .strict_event_sync
             .store(true, atomic::Ordering::Release);
-        Ok(())
     }
 
     /// Stage an `MTLCommandBuffer::encodeWaitForEvent(event, value)` for
@@ -1313,12 +1309,14 @@ unsafe impl Send for SharedEvent {}
 unsafe impl Sync for SharedEvent {}
 
 impl SharedEvent {
-    pub fn raw(&self) -> &ProtocolObject<dyn MTLSharedEvent> {
-        &self.0
+    /// Makes the next submission on `queue` wait until the event reaches `value`.
+    pub fn stage_wait(&self, queue: &Queue, value: u64) {
+        queue.add_wait_event(self.0.clone(), value);
     }
 
-    pub fn retained(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
-        self.0.clone()
+    /// Makes the next submission on `queue` signal `value` once it completes.
+    pub fn stage_signal(&self, queue: &Queue, value: u64) {
+        queue.add_signal_event(self.0.clone(), value);
     }
 
     pub fn signaled_value(&self) -> u64 {

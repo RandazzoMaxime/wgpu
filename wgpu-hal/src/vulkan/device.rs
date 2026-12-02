@@ -331,6 +331,8 @@ impl super::Device {
             copy_size: desc.copy_extent(),
             identity,
             present_transition: super::PresentTransition::PresentSrc,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            dma_buf: None,
         }
     }
 

@@ -25,6 +25,10 @@ mod life;
 pub mod queue;
 pub mod ray_tracing;
 pub mod resource;
+#[cfg_attr(
+    not(any(metal, vulkan, dx12)),
+    allow(dead_code, unreachable_code, unused_variables)
+)]
 pub mod shared_texture;
 mod stage_compiler;
 pub(crate) mod surface_config;

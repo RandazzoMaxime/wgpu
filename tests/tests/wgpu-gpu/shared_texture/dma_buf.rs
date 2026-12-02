@@ -4,17 +4,16 @@
 
 use std::{
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 
-use wgpu::{hal, *};
+use wgpu::*;
 use wgpu_test::{apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
 
-use super::{clear, copy_to, pattern, readback_buffer, MAGENTA, ROW_BYTES, SIZE};
+use super::{
+    assert_blocked, clear, copy_out, pattern, pattern_image, try_create, MAGENTA, ROW_BYTES, SIZE,
+};
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.extend([
@@ -46,17 +45,7 @@ fn params() -> TestParameters {
 }
 
 fn create(device: &Device, modifiers: &[u64]) -> Option<SharedTexture> {
-    let result = device.create_shared_texture(&SharedTextureDescriptor {
-        label: Some("dma-buf"),
-        size: Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-        format: TextureFormat::Rgba8Unorm,
-        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
-        memory: SharedMemory::DmaBuf { modifiers },
-    });
+    let result = try_create(device, SharedMemory::DmaBuf { modifiers });
     match result {
         Ok(shared) => Some(shared),
         Err(SharedTextureError::Unsupported | SharedTextureError::UnsupportedFormat(_))
@@ -285,22 +274,14 @@ static DMA_BUF_CPU_TO_GPU: GpuTestConfiguration = GpuTestConfiguration::new()
             }
         }
 
-        let readback = readback_buffer(&ctx.device);
         let access = shared.begin_access(&ctx.queue, None).unwrap();
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        copy_to(&mut encoder, &access, &readback);
-        ctx.queue.submit([encoder.finish()]);
+        let (readback, commands) = copy_out(&ctx.device, &access);
+        ctx.queue.submit([commands]);
         access.end(None).unwrap();
 
-        readback.slice(..).map_async(MapMode::Read, |r| r.unwrap());
-        ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
-        let data = readback.slice(..).get_mapped_range().unwrap();
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let i = ((y * SIZE + x) * 4) as usize;
-                assert_eq!(data[i..i + 4], pattern(y, x), "texel ({x}, {y})");
-            }
-        }
+        readback
+            .assert_buffer_contents(&ctx, &pattern_image())
+            .await;
     });
 
 #[apply(gpu_test!)]
@@ -315,9 +296,6 @@ static DMA_BUF_IMPLICIT_SYNC: GpuTestConfiguration = GpuTestConfiguration::new()
             return;
         };
         let (fd, _) = export(&shared);
-        let sync_files = unsafe { ctx.device.as_hal::<hal::api::Vulkan>() }
-            .is_some_and(|device| device.supports_sync_files());
-        eprintln!("sync files supported: {sync_files}");
 
         // A foreign writer that has not finished yet.
         attach_write_fence(&fd, &sw_sync.fence(1));
@@ -331,22 +309,10 @@ static DMA_BUF_IMPLICIT_SYNC: GpuTestConfiguration = GpuTestConfiguration::new()
             })
         };
 
-        let readback = readback_buffer(&ctx.device);
         let access = shared.begin_access(&ctx.queue, None).unwrap();
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        copy_to(&mut encoder, &access, &readback);
-        ctx.queue.submit([encoder.finish()]);
-        let done = Arc::new(AtomicBool::new(false));
-        let done_clone = done.clone();
-        ctx.queue
-            .on_submitted_work_done(move || done_clone.store(true, Ordering::SeqCst));
-
-        std::thread::sleep(Duration::from_millis(100));
-        ctx.device.poll(PollType::Poll).unwrap();
-        assert!(
-            !done.load(Ordering::SeqCst),
-            "the copy did not wait for the foreign writer"
-        );
+        let (_readback, commands) = copy_out(&ctx.device, &access);
+        ctx.queue.submit([commands]);
+        let done = assert_blocked(&ctx);
 
         let start = Instant::now();
         access.end(None).unwrap();
@@ -360,7 +326,7 @@ static DMA_BUF_IMPLICIT_SYNC: GpuTestConfiguration = GpuTestConfiguration::new()
         } else {
             // Drivers that wait on the CPU, like lavapipe, export the sync file
             // of a submission once it runs, or end fell back to a CPU wait.
-            eprintln!("end waited for the writer (sync files: {sync_files})");
+            eprintln!("end waited for the writer");
         }
 
         watchdog.join().unwrap();

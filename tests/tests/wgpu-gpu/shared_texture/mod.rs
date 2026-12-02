@@ -1,18 +1,20 @@
-//! Tests for `Device::create_shared_texture`.
-//!
-//! The tests of this module run on every backend. The platform modules
-//! simulate the other user of the memory on the CPU: through the `IOSurface`
-//! and the `MTLSharedEvent` on Apple platforms, and through the DMA-buf and
-//! `sw_sync` fences on Linux.
+//! Tests for `Device::create_shared_texture`. The platform modules simulate
+//! the other user of the memory on the CPU.
 
 #[cfg(target_vendor = "apple")]
 mod apple;
 #[cfg(target_os = "linux")]
 mod dma_buf;
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use wgpu::*;
 use wgpu_test::{
-    apply, fail, gpu_test, valid, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+    apply, fail, gpu_test, image::ReadbackBuffers, valid, GpuTestConfiguration, GpuTestInitializer,
+    TestParameters, TestingContext,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -38,73 +40,55 @@ fn params() -> TestParameters {
     ))
 }
 
-fn create(device: &Device) -> SharedTexture {
-    device
-        .create_shared_texture(&SharedTextureDescriptor {
-            memory: Default::default(),
-            label: Some("shared"),
-            size: Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::COPY_SRC
-                | TextureUsages::COPY_DST
-                | TextureUsages::RENDER_ATTACHMENT,
-        })
-        .unwrap()
+fn try_create(
+    device: &Device,
+    memory: SharedMemory<'_>,
+) -> Result<SharedTexture, SharedTextureError> {
+    device.create_shared_texture(&SharedTextureDescriptor {
+        memory,
+        label: Some("shared"),
+        size: Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
+    })
 }
 
-fn copy_out(device: &Device, texture: &Texture) -> CommandBuffer {
-    let buffer = device.create_buffer(&BufferDescriptor {
-        label: None,
-        size: (ROW_BYTES * SIZE) as u64,
-        usage: BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+fn create(device: &Device) -> SharedTexture {
+    try_create(device, SharedMemory::Native).unwrap()
+}
+
+/// Commands that copy `texture` to the returned buffers.
+fn copy_out(device: &Device, texture: &Texture) -> (ReadbackBuffers, CommandBuffer) {
+    let readback = ReadbackBuffers::new(device, texture);
     let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(ROW_BYTES),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
-    encoder.finish()
+    readback.copy_from(device, &mut encoder, texture);
+    (readback, encoder.finish())
 }
 
 fn pattern(y: u32, x: u32) -> [u8; 4] {
     [x as u8, y as u8, (x ^ y) as u8, 255]
 }
 
-fn readback_buffer(device: &Device) -> Buffer {
-    device.create_buffer(&BufferDescriptor {
-        label: None,
-        size: (ROW_BYTES * SIZE) as u64,
-        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    })
+fn pattern_image() -> Vec<u8> {
+    let texels = (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| pattern(y, x)));
+    texels.flatten().collect()
 }
 
-fn copy_to(encoder: &mut CommandEncoder, texture: &Texture, buffer: &Buffer) {
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        TexelCopyBufferInfo {
-            buffer,
-            layout: TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(ROW_BYTES),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
+/// Asserts that the work submitted so far stays blocked, and returns a flag
+/// set once it completes.
+fn assert_blocked(ctx: &TestingContext) -> Arc<AtomicBool> {
+    let done = Arc::new(AtomicBool::new(false));
+    let done_clone = done.clone();
+    ctx.queue
+        .on_submitted_work_done(move || done_clone.store(true, Ordering::SeqCst));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    ctx.device.poll(PollType::Poll).unwrap();
+    assert!(!done.load(Ordering::SeqCst), "the work did not wait");
+    done
 }
 
 fn clear(device: &Device, queue: &Queue, texture: &Texture, color: Color) {
@@ -146,7 +130,7 @@ static SHARED_TEXTURE_USE_OUTSIDE_ACCESS: GpuTestConfiguration = GpuTestConfigur
         drop(access);
 
         // Recorded while not accessed, and submitted while not accessed.
-        let commands = copy_out(&ctx.device, &texture);
+        let (_, commands) = copy_out(&ctx.device, &texture);
         fail(
             &ctx.device,
             || ctx.queue.submit([commands]),
@@ -175,7 +159,7 @@ static SHARED_TEXTURE_USE_OUTSIDE_ACCESS: GpuTestConfiguration = GpuTestConfigur
         );
 
         // Recorded while not accessed, but submitted during an access.
-        let commands = copy_out(&ctx.device, &texture);
+        let (_, commands) = copy_out(&ctx.device, &texture);
         let access = shared.begin_access(&ctx.queue, None).unwrap();
         valid(&ctx.device, || ctx.queue.submit([commands]));
         access.end(None).unwrap();
@@ -224,7 +208,7 @@ static SHARED_TEXTURE_INVALID: GpuTestConfiguration = GpuTestConfiguration::new(
             texture_binding_view_dimension: None,
         });
         // Plain textures are unaffected by shared access validation.
-        let commands = copy_out(&ctx.device, &texture);
+        let (_, commands) = copy_out(&ctx.device, &texture);
         valid(&ctx.device, || ctx.queue.submit([commands]));
     });
 
@@ -253,7 +237,6 @@ static SHARED_TEXTURE_FENCE_SIGNALS: GpuTestConfiguration = GpuTestConfiguration
         }
         let shared = create(&ctx.device);
         let fence = ctx.device.create_shared_fence().unwrap();
-        let readback = readback_buffer(&ctx.device);
 
         let access = shared.begin_access(&ctx.queue, None).unwrap();
         clear(&ctx.device, &ctx.queue, &access, MAGENTA);
@@ -263,18 +246,13 @@ static SHARED_TEXTURE_FENCE_SIGNALS: GpuTestConfiguration = GpuTestConfiguration
 
         // The second access waits for the first one, then reads what it wrote.
         let access = shared.begin_access(&ctx.queue, Some((&fence, 1))).unwrap();
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        copy_to(&mut encoder, &access, &readback);
-        ctx.queue.submit([encoder.finish()]);
+        let (readback, commands) = copy_out(&ctx.device, &access);
+        ctx.queue.submit([commands]);
         access.end(Some((&fence, 2))).unwrap();
 
-        readback.slice(..).map_async(MapMode::Read, |r| r.unwrap());
-        ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+        let magenta = [255, 0, 255, 255].repeat((SIZE * SIZE) as usize);
+        readback.assert_buffer_contents(&ctx, &magenta).await;
         assert_eq!(fence.completed_value(), 2);
-        let data = readback.slice(..).get_mapped_range().unwrap();
-        assert!(data
-            .chunks_exact(4)
-            .all(|texel| texel == [255, 0, 255, 255]));
     });
 
 #[apply(gpu_test!)]

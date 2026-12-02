@@ -30,26 +30,26 @@ pub struct SharedTextureDescriptor<'a> {
 /// [`SharedTextureAccess::end`]. Submitting work that uses it at any other time,
 /// including through a clone of the [`Texture`], is a validation error.
 ///
-/// Outside of an access, the texture belongs to the other users of the memory:
-/// on Vulkan it is released to them with a queue family ownership transfer, in
-/// the `GENERAL` layout, and on DX12 it is in the `COMMON` state. Accesses are
-/// ordered with the other users through [`SharedFence`]s, and, for DMA-bufs,
-/// through the implicit synchronization of the kernel as well: no fence is
-/// needed to share a DMA-buf with a compositor, a video decoder or GL.
+/// Accesses are ordered with the other users of the memory through
+/// [`SharedFence`]s. DMA-bufs are also synchronized by the kernel, so they need
+/// no fence.
 ///
 /// Created with [`Device::create_shared_texture`].
 #[derive(Debug)]
 pub struct SharedTexture {
     texture: Texture,
-    core: Arc<wgc::resource::Texture>,
 }
 
 impl SharedTexture {
+    fn core(&self) -> &Arc<wgc::resource::Texture> {
+        &self.texture.inner.as_core().wgpu_texture
+    }
+
     /// The native handle of the memory, to give to the other users of the texture.
     ///
     /// See [`SharedTextureHandle`] for which handles the caller owns.
     pub fn native_handle(&self) -> Result<SharedTextureHandle, SharedTextureError> {
-        self.core.shared_native_handle()
+        self.core().shared_native_handle()
     }
 
     /// Starts using the texture on `queue`.
@@ -61,7 +61,7 @@ impl SharedTexture {
         queue: &Queue,
         wait: Option<(&SharedFence, u64)>,
     ) -> Result<SharedTextureAccess<'_>, SharedTextureError> {
-        self.core
+        self.core()
             .begin_shared_access(wait.map(|(fence, value)| (&*fence.inner, value)))?;
         Ok(SharedTextureAccess {
             shared: self,
@@ -92,7 +92,7 @@ impl SharedTextureAccess<'_> {
     }
 
     fn end_inner(&self, signal: Option<(&SharedFence, u64)>) -> Result<(), SharedTextureError> {
-        self.shared.core.end_shared_access(
+        self.shared.core().end_shared_access(
             &self.queue.inner.as_core().wgpu_queue,
             signal.map(|(fence, value)| (&*fence.inner, value)),
         )
@@ -141,9 +141,7 @@ impl SharedFence {
 impl Device {
     /// Whether [`Self::create_shared_texture`] is supported.
     ///
-    /// It is supported on Metal, on DX12, and on Vulkan when the driver can
-    /// export memory (with `VK_EXT_metal_objects` on Apple platforms). It is
-    /// not supported on GL or WebGPU.
+    /// It is on Metal, on DX12, and on Vulkan when the driver can export memory.
     pub fn supports_shared_textures(&self) -> bool {
         self.inner
             .as_core_opt()
@@ -152,9 +150,8 @@ impl Device {
 
     /// Whether [`Self::create_shared_fence`] is supported.
     ///
-    /// It is supported on Metal, on DX12, and on Vulkan when the driver can
-    /// export timeline semaphores. DMA-bufs do not need fences: the kernel
-    /// orders their accesses.
+    /// It is on Metal, on DX12, and on Vulkan when the driver can export
+    /// timeline semaphores.
     pub fn supports_shared_fences(&self) -> bool {
         self.inner
             .as_core_opt()
@@ -187,14 +184,11 @@ impl Device {
             },
             desc.memory,
         )?;
+        let inner = crate::backend::wgpu_core::CoreTexture { wgpu_texture: core };
         Ok(SharedTexture {
             texture: Texture {
-                inner: crate::backend::wgpu_core::CoreTexture {
-                    wgpu_texture: core.clone(),
-                }
-                .into(),
+                inner: inner.into(),
             },
-            core,
         })
     }
 

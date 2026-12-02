@@ -30,7 +30,6 @@ struct Phases {
     produce: Vec<Duration>,
     transfer: Vec<Duration>,
     gpu: Vec<Duration>,
-    total: Vec<Duration>,
 }
 
 impl Phases {
@@ -41,11 +40,18 @@ impl Phases {
         }
     }
 
-    fn push(&mut self, produce: Duration, transfer: Duration, gpu: Duration) {
-        self.produce.push(produce);
-        self.transfer.push(transfer);
-        self.gpu.push(gpu);
-        self.total.push(produce + transfer + gpu);
+    /// Records the frame that went through its phases at `times`, after the warmup.
+    fn record(&mut self, frame: usize, times: [Instant; 4]) {
+        if frame >= WARMUP {
+            self.produce.push(times[1] - times[0]);
+            self.transfer.push(times[2] - times[1]);
+            self.gpu.push(times[3] - times[2]);
+        }
+    }
+
+    fn total(&self) -> Vec<Duration> {
+        let frames = self.produce.iter().zip(&self.transfer).zip(&self.gpu);
+        frames.map(|((&a, &b), &c)| a + b + c).collect()
     }
 }
 
@@ -71,9 +77,11 @@ fn gpu_allocated(device: &wgpu::Device) -> Option<u64> {
     Some(hal.raw_device().currentAllocatedSize() as u64)
 }
 
-fn fill(frame: u32, width: u32, rows: impl Iterator<Item = (u32, *mut u8)>) {
-    for (y, row) in rows {
-        let row = unsafe { core::slice::from_raw_parts_mut(row.cast::<u32>(), width as usize) };
+/// Fills the rows of a frame, `stride` bytes apart from `base`.
+fn fill(frame: u32, width: u32, height: u32, base: *mut u8, stride: usize) {
+    for y in 0..height {
+        let row = unsafe { base.add(y as usize * stride) }.cast::<u32>();
+        let row = unsafe { core::slice::from_raw_parts_mut(row, width as usize) };
         for (x, texel) in row.iter_mut().enumerate() {
             *texel = (x as u32 ^ y).wrapping_add(frame) | 0xff00_0000;
         }
@@ -204,11 +212,12 @@ fn run_copy(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32)
     let mut phases = Phases::default();
     for i in 0..WARMUP + FRAMES {
         let t0 = Instant::now();
-        let base = producer.as_mut_ptr();
         fill(
             i as u32,
             width,
-            (0..height).map(|y| (y, unsafe { base.add((y * width * 4) as usize) })),
+            height,
+            producer.as_mut_ptr(),
+            width as usize * 4,
         );
         let t1 = Instant::now();
         queue.write_texture(
@@ -226,9 +235,7 @@ fn run_copy(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32)
         phases.sample_memory(device);
         wait(device);
         let t3 = Instant::now();
-        if i >= WARMUP {
-            phases.push(t1 - t0, t2 - t1, t3 - t2);
-        }
+        phases.record(i, [t0, t1, t2, t3]);
     }
     phases
 }
@@ -265,12 +272,7 @@ fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u3
         // The producer owns the memory: the previous access has signaled the fence.
         unsafe { surface.lock(IOSurfaceLockOptions::empty(), core::ptr::null_mut()) };
         let base = surface.base_address().as_ptr().cast::<u8>();
-        let stride = surface.bytes_per_row();
-        fill(
-            i as u32,
-            width,
-            (0..height).map(|y| (y, unsafe { base.add(y as usize * stride) })),
-        );
+        fill(i as u32, width, height, base, surface.bytes_per_row());
         unsafe { surface.unlock(IOSurfaceLockOptions::empty(), core::ptr::null_mut()) };
         value += 1;
         let _: () = unsafe { msg_send![event, setSignaledValue: value] };
@@ -284,9 +286,7 @@ fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u3
         wait(device);
         let t3 = Instant::now();
         assert_eq!(fence.completed_value(), value);
-        if i >= WARMUP {
-            phases.push(t1 - t0, t2 - t1, t3 - t2);
-        }
+        phases.record(i, [t0, t1, t2, t3]);
     }
     phases
 }
@@ -301,7 +301,7 @@ fn report(name: &str, phases: &Phases) {
         cell(&phases.produce),
         cell(&phases.transfer),
         cell(&phases.gpu),
-        cell(&phases.total)
+        cell(&phases.total())
     );
 }
 

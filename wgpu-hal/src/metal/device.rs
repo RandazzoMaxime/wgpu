@@ -467,21 +467,12 @@ impl super::Device {
         }
     }
 
-    /// Returns the `IOSurface` pixel format and bytes per element used for
-    /// shared textures of `format`, or `None` if `format` cannot be shared.
-    pub fn shared_texture_format(format: wgt::TextureFormat) -> Option<(u32, usize)> {
-        crate::auxil::io_surface::shared_texture_format(format)
-    }
-
     /// Creates a 2D texture whose storage is a new `IOSurface`.
-    ///
-    /// The `IOSurface` can be retrieved with `texture.raw_handle().iosurface()`.
     ///
     /// # Safety
     ///
-    /// - `desc` must describe a 2D texture with one mip level, one layer and
-    ///   one sample, with a format accepted by [`Self::shared_texture_format`].
-    /// - `desc.size` must be within the device limits.
+    /// `desc` must describe a 2D texture with one mip level, one layer and one
+    /// sample, of a size within the device limits.
     pub unsafe fn create_shared_texture(
         &self,
         desc: &crate::TextureDescriptor,

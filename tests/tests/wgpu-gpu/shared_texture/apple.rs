@@ -2,17 +2,16 @@
 //! `IOSurface` and the `MTLSharedEvent`.
 
 use core::ptr::{null_mut, NonNull};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::atomic::Ordering;
 
 use objc2::{msg_send, runtime::AnyObject};
 use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
 use wgpu::*;
 use wgpu_test::{apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
 
-use super::{create, pattern, ROW_BYTES, SIZE};
+use super::{
+    assert_blocked, clear, copy_out, create, pattern, pattern_image, MAGENTA, ROW_BYTES, SIZE,
+};
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.extend([
@@ -70,44 +69,14 @@ static SHARED_TEXTURE_WAITS_FOR_PRODUCER: GpuTestConfiguration = GpuTestConfigur
         assert!(ctx.device.supports_shared_textures());
         let shared = create(&ctx.device);
         let fence = ctx.device.create_shared_fence().unwrap();
-        let readback = ctx.device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: (ROW_BYTES * SIZE) as u64,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let access = shared.begin_access(&ctx.queue, Some((&fence, 1))).unwrap();
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            access.as_image_copy(),
-            TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(ROW_BYTES),
-                    rows_per_image: None,
-                },
-            },
-            access.size(),
-        );
-        let commands = encoder.finish();
+        let (readback, commands) = copy_out(&ctx.device, &access);
         // An unrelated submission between encoding and submitting must not
         // release the copy.
         ctx.queue.submit([]);
         ctx.queue.submit([commands]);
-        let done = Arc::new(AtomicBool::new(false));
-        let done_clone = done.clone();
-        ctx.queue
-            .on_submitted_work_done(move || done_clone.store(true, Ordering::SeqCst));
-
-        // The copy must stay blocked until the producer signals.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        ctx.device.poll(PollType::Poll).unwrap();
-        assert!(
-            !done.load(Ordering::SeqCst),
-            "the copy did not wait for the fence"
-        );
+        let done = assert_blocked(&ctx);
 
         with_surface_rows(surface(&shared), false, |y, row| {
             for (x, texel) in row.chunks_exact_mut(4).enumerate() {
@@ -117,17 +86,11 @@ static SHARED_TEXTURE_WAITS_FOR_PRODUCER: GpuTestConfiguration = GpuTestConfigur
         signal_on_cpu(&fence, 1);
         access.end(Some((&fence, 2))).unwrap();
 
-        readback.slice(..).map_async(MapMode::Read, |r| r.unwrap());
-        ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+        readback
+            .assert_buffer_contents(&ctx, &pattern_image())
+            .await;
         assert!(done.load(Ordering::SeqCst));
         assert_eq!(fence.completed_value(), 2);
-        let data = readback.slice(..).get_mapped_range().unwrap();
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let i = ((y * SIZE + x) * 4) as usize;
-                assert_eq!(data[i..i + 4], pattern(y, x), "texel ({x}, {y})");
-            }
-        }
     });
 
 #[apply(gpu_test!)]
@@ -138,26 +101,7 @@ static SHARED_TEXTURE_SIGNALS_CONSUMER: GpuTestConfiguration = GpuTestConfigurat
         let fence = ctx.device.create_shared_fence().unwrap();
 
         let access = shared.begin_access(&ctx.queue, None).unwrap();
-        let view = access.create_view(&Default::default());
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        encoder.begin_render_pass(&RenderPassDescriptor {
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(Color {
-                        r: 1.0,
-                        g: 0.0,
-                        b: 1.0,
-                        a: 1.0,
-                    }),
-                    store: StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        ctx.queue.submit([encoder.finish()]);
+        clear(&ctx.device, &ctx.queue, &access, MAGENTA);
         access.end(Some((&fence, 1))).unwrap();
 
         ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
