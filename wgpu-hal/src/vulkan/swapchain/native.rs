@@ -586,6 +586,8 @@ impl Swapchain for NativeSwapchain {
                 },
                 identity,
                 present_transition: crate::vulkan::PresentTransition::PresentSrc,
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                dma_buf: None,
             },
             metadata: Box::new(NativeSurfaceTextureMetadata {
                 acquire_semaphores: acquire_semaphore_arc,

@@ -1,12 +1,30 @@
 //! Shared textures and semaphores: `IOSurface` and `MTLSharedEvent` on Apple
-//! platforms, opaque handles elsewhere.
+//! platforms, opaque handles or DMA-bufs elsewhere.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{ffi::c_void, ptr::NonNull};
 
+use arrayvec::ArrayVec;
 use ash::vk;
 
 use super::map_host_device_oom_err;
+
+/// The kind of memory to create a shared texture with.
+#[derive(Clone, Copy, Debug)]
+pub enum SharedMemoryKind<'a> {
+    /// An `IOSurface` on Apple platforms, an opaque file descriptor or Win32
+    /// handle elsewhere.
+    Native,
+    /// A DMA-buf with one of `modifiers`, or any supported one if it is empty.
+    DmaBuf { modifiers: &'a [u64] },
+}
+
+/// One memory plane of a DMA-buf.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    pub offset: u64,
+    pub stride: u64,
+}
 
 /// A native handle to the memory of a shared texture.
 ///
@@ -15,8 +33,21 @@ use super::map_host_device_oom_err;
 #[derive(Debug)]
 pub enum SharedMemoryHandle {
     IoSurface(NonNull<c_void>),
-    OpaqueFd { fd: i32, size: u64 },
-    OpaqueWin32 { handle: vk::HANDLE, size: u64 },
+    OpaqueFd {
+        fd: i32,
+        size: u64,
+    },
+    OpaqueWin32 {
+        handle: vk::HANDLE,
+        size: u64,
+    },
+    DmaBuf {
+        fd: i32,
+        /// The `DRM_FORMAT_*` four character code.
+        fourcc: u32,
+        modifier: u64,
+        planes: ArrayVec<DmaBufPlane, 4>,
+    },
 }
 
 /// A native handle to a shared semaphore.
@@ -28,6 +59,49 @@ pub enum SharedSemaphoreHandle {
     MtlSharedEvent(NonNull<c_void>),
     OpaqueFd(i32),
     OpaqueWin32(vk::HANDLE),
+}
+
+/// Semaphores created for one submission, destroyed once it has completed.
+#[derive(Debug, Default)]
+pub(super) struct OwnedSemaphores {
+    staged: Vec<vk::Semaphore>,
+    retired: Vec<(vk::Semaphore, crate::FenceValue)>,
+}
+
+impl OwnedSemaphores {
+    /// Called after the submission that consumed the staged semaphores.
+    pub(super) fn submitted(&mut self, value: crate::FenceValue) {
+        self.retired
+            .extend(self.staged.drain(..).map(|semaphore| (semaphore, value)));
+    }
+
+    pub(super) fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    pub(super) unsafe fn destroy_completed(
+        &mut self,
+        device: &ash::Device,
+        latest: crate::FenceValue,
+    ) {
+        self.retired.retain(|&(semaphore, value)| {
+            let done = value <= latest;
+            if done {
+                unsafe { device.destroy_semaphore(semaphore, None) };
+            }
+            !done
+        });
+    }
+
+    pub(super) unsafe fn destroy_all(&mut self, device: &ash::Device) {
+        for semaphore in self
+            .staged
+            .drain(..)
+            .chain(self.retired.drain(..).map(|(semaphore, _)| semaphore))
+        {
+            unsafe { device.destroy_semaphore(semaphore, None) };
+        }
+    }
 }
 
 /// A timeline semaphore that can be shared with other APIs or processes.
@@ -100,17 +174,23 @@ impl super::Device {
     pub unsafe fn create_shared_texture(
         &self,
         desc: &crate::TextureDescriptor,
+        kind: SharedMemoryKind,
     ) -> Result<Option<super::Texture>, crate::DeviceError> {
-        if !platform::supports_texture(self, desc) {
-            return Ok(None);
+        match kind {
+            SharedMemoryKind::DmaBuf { modifiers } => unsafe {
+                self.create_dma_buf_texture(desc, modifiers)
+            },
+            SharedMemoryKind::Native if !platform::supports_texture(self, desc) => Ok(None),
+            SharedMemoryKind::Native => {
+                let info = image_info(self, desc, vk::ImageTiling::OPTIMAL);
+                let (raw, memory) = unsafe { platform::create_image(self, desc, info) }?;
+                let mut texture = unsafe {
+                    self.texture_from_raw(raw, desc, None, super::TextureMemory::Dedicated(memory))
+                };
+                texture.present_transition = super::PresentTransition::ReleaseToExternal;
+                Ok(Some(texture))
+            }
         }
-        let info = image_info(self, desc, vk::ImageTiling::OPTIMAL);
-        let (raw, memory) = unsafe { platform::create_image(self, desc, info) }?;
-        let mut texture = unsafe {
-            self.texture_from_raw(raw, desc, None, super::TextureMemory::Dedicated(memory))
-        };
-        texture.present_transition = super::PresentTransition::ReleaseToExternal;
-        Ok(Some(texture))
     }
 
     /// Creates the image, and binds it to a new dedicated allocation that can
@@ -161,6 +241,10 @@ impl super::Device {
         &self,
         texture: &super::Texture,
     ) -> Result<SharedMemoryHandle, crate::DeviceError> {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(dma_buf) = &texture.dma_buf {
+            return dma_buf.export();
+        }
         platform::export_memory(self, texture)
     }
 
@@ -515,5 +599,407 @@ mod platform {
         semaphore: vk::Semaphore,
     ) -> Result<SharedSemaphoreHandle, DeviceError> {
         handle::export_semaphore(&device.extension_fns, semaphore)
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub(super) use dma_buf::DmaBuf;
+
+/// DMA-bufs, and their implicit synchronization through sync files.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod dma_buf {
+    use alloc::vec::Vec;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
+
+    use arrayvec::ArrayVec;
+    use ash::{ext, vk};
+
+    use super::{DmaBufPlane, SharedMemoryHandle};
+    use crate::{
+        vulkan::{map_host_device_oom_err, Device, PresentTransition, Queue, Texture},
+        DeviceError,
+    };
+
+    const DMA_BUF_SYNC_READ: u32 = 1;
+    const DMA_BUF_SYNC_WRITE: u32 = 2;
+    // _IOWR('b', 2, struct dma_buf_export_sync_file)
+    const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::Ioctl = 0xC008_6202u32 as _;
+    // _IOW('b', 3, struct dma_buf_import_sync_file)
+    const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::Ioctl = 0x4008_6203u32 as _;
+
+    const HANDLE: vk::ExternalMemoryHandleTypeFlags =
+        vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    const SYNC_FD: vk::ExternalSemaphoreHandleTypeFlags =
+        vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
+
+    #[repr(C)]
+    struct SyncFileArg {
+        flags: u32,
+        fd: i32,
+    }
+
+    /// The DMA-buf backing a shared texture.
+    #[derive(Debug)]
+    pub struct DmaBuf {
+        fd: OwnedFd,
+        fourcc: u32,
+        modifier: u64,
+        planes: ArrayVec<DmaBufPlane, 4>,
+        /// Whether wgpu writes to the texture.
+        writes: bool,
+        /// Whether accesses are ordered on the GPU, through sync files.
+        sync_files: bool,
+    }
+
+    impl DmaBuf {
+        pub(super) fn export(&self) -> Result<SharedMemoryHandle, DeviceError> {
+            let fd = self.fd.try_clone().map_err(|_| DeviceError::OutOfMemory)?;
+            Ok(SharedMemoryHandle::DmaBuf {
+                fd: fd.into_raw_fd(),
+                fourcc: self.fourcc,
+                modifier: self.modifier,
+                planes: self.planes.clone(),
+            })
+        }
+
+        fn sync_file_ioctl(&self, request: libc::Ioctl, fd: i32) -> Option<i32> {
+            let mut arg = SyncFileArg {
+                flags: if self.writes {
+                    DMA_BUF_SYNC_WRITE
+                } else {
+                    DMA_BUF_SYNC_READ
+                },
+                fd,
+            };
+            let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), request, &mut arg) };
+            (ret == 0).then_some(arg.fd)
+        }
+
+        /// A sync file that signals once the other users are done with the
+        /// accesses that conflict with ours.
+        fn export_sync_file(&self) -> Option<OwnedFd> {
+            self.sync_file_ioctl(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, -1)
+                .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+
+        /// Makes the other users wait for `sync_file` before their conflicting
+        /// accesses.
+        fn import_sync_file(&self, sync_file: &OwnedFd) -> bool {
+            self.sync_file_ioctl(DMA_BUF_IOCTL_IMPORT_SYNC_FILE, sync_file.as_raw_fd())
+                .is_some()
+        }
+
+        /// Blocks until the other users are done with the accesses that
+        /// conflict with ours.
+        fn wait_idle(&self) {
+            let mut pollfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: if self.writes {
+                    libc::POLLOUT
+                } else {
+                    libc::POLLIN
+                },
+                revents: 0,
+            };
+            while unsafe { libc::poll(&mut pollfd, 1, -1) } < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
+        }
+    }
+
+    /// Returns the `DRM_FORMAT_*` code of `format`, if it has one.
+    fn fourcc(format: wgt::TextureFormat) -> Option<u32> {
+        use wgt::TextureFormat as Tf;
+        let code = match format {
+            Tf::Bgra8Unorm => b"AR24",
+            Tf::Rgba8Unorm => b"AB24",
+            Tf::R8Unorm => b"R8  ",
+            Tf::Rgba16Float => b"AB4H",
+            _ => return None,
+        };
+        Some(u32::from_le_bytes(*code))
+    }
+
+    impl Device {
+        /// The modifiers of `requested` (or all of them if it is empty) that
+        /// can back a shared texture, with their memory plane counts.
+        fn dma_buf_modifiers(
+            &self,
+            desc: &crate::TextureDescriptor,
+            requested: &[u64],
+        ) -> Vec<(u64, u32)> {
+            let format = self.shared.private_caps.map_texture_format(desc.format);
+            let instance = &self.shared.instance.raw;
+            let phd = self.shared.physical_device;
+
+            let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+            let mut props = vk::FormatProperties2::default().push_next(&mut list);
+            unsafe { instance.get_physical_device_format_properties2(phd, format, &mut props) };
+            let mut modifiers = vec![
+                vk::DrmFormatModifierPropertiesEXT::default();
+                list.drm_format_modifier_count as usize
+            ];
+            let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+                .drm_format_modifier_properties(&mut modifiers);
+            let mut props = vk::FormatProperties2::default().push_next(&mut list);
+            unsafe { instance.get_physical_device_format_properties2(phd, format, &mut props) };
+
+            modifiers.retain(|m| {
+                let modifier = m.drm_format_modifier;
+                let mut external =
+                    vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
+                let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+                    .drm_format_modifier(modifier)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                let info = self
+                    .image_format_info(desc, vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .push_next(&mut external)
+                    .push_next(&mut modifier_info);
+                (requested.is_empty() || requested.contains(&modifier))
+                    && self.image_exportable(&info, desc)
+            });
+            modifiers
+                .iter()
+                .map(|m| (m.drm_format_modifier, m.drm_format_modifier_plane_count))
+                .collect()
+        }
+
+        /// Whether DMA-bufs can be synchronized on the GPU through sync files.
+        fn supports_sync_files(&self) -> bool {
+            let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(SYNC_FD);
+            self.shared.extension_fns.external_semaphore_fd.is_some()
+                && self.semaphore_features(&info).contains(
+                    vk::ExternalSemaphoreFeatureFlags::EXPORTABLE
+                        | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE,
+                )
+        }
+
+        pub(super) unsafe fn create_dma_buf_texture(
+            &self,
+            desc: &crate::TextureDescriptor,
+            requested: &[u64],
+        ) -> Result<Option<Texture>, DeviceError> {
+            let shared = &self.shared;
+            let (Some(drm_fns), Some(memory_fns), Some(fourcc), true) = (
+                shared.extension_fns.image_drm_format_modifier.as_ref(),
+                shared.extension_fns.external_memory_fd.as_ref(),
+                fourcc(desc.format),
+                shared
+                    .enabled_extensions
+                    .contains(&ext::external_memory_dma_buf::NAME),
+            ) else {
+                return Ok(None);
+            };
+            let candidates = self.dma_buf_modifiers(desc, requested);
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let modifiers: Vec<u64> = candidates.iter().map(|&(modifier, _)| modifier).collect();
+
+            let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(HANDLE);
+            let mut modifier_list = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+                .drm_format_modifiers(&modifiers);
+            let info = super::image_info(self, desc, vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .push_next(&mut external)
+                .push_next(&mut modifier_list);
+            let (raw, memory) = unsafe { self.create_image_with_memory(&info, HANDLE) }?;
+
+            let describe = || {
+                let mut props = vk::ImageDrmFormatModifierPropertiesEXT::default();
+                unsafe { drm_fns.get_image_drm_format_modifier_properties(raw, &mut props) }?;
+                let fd_info = vk::MemoryGetFdInfoKHR::default()
+                    .memory(memory)
+                    .handle_type(HANDLE);
+                let fd = unsafe { memory_fns.get_memory_fd(&fd_info) }?;
+                Ok((props.drm_format_modifier, unsafe {
+                    OwnedFd::from_raw_fd(fd)
+                }))
+            };
+            let (modifier, fd) = describe().map_err(|e| {
+                unsafe {
+                    shared.raw.free_memory(memory, None);
+                    shared.raw.destroy_image(raw, None);
+                }
+                map_host_device_oom_err(e)
+            })?;
+
+            let plane_count = candidates
+                .iter()
+                .find(|&&(candidate, _)| candidate == modifier)
+                .map_or(1, |&(_, count)| count as usize);
+            let planes = [
+                vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+                vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+                vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+                vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+            ]
+            .into_iter()
+            .take(plane_count)
+            .map(|aspect_mask| {
+                let subresource = vk::ImageSubresource::default().aspect_mask(aspect_mask);
+                let layout = unsafe { shared.raw.get_image_subresource_layout(raw, subresource) };
+                DmaBufPlane {
+                    offset: layout.offset,
+                    stride: layout.row_pitch,
+                }
+            })
+            .collect();
+
+            let mut dma_buf = DmaBuf {
+                fd,
+                fourcc,
+                modifier,
+                planes,
+                writes: desc
+                    .usage
+                    .intersects(wgt::TextureUses::all() - wgt::TextureUses::INCLUSIVE),
+                sync_files: false,
+            };
+            // Kernels before 6.0 cannot export or import sync files.
+            dma_buf.sync_files = self.supports_sync_files() && dma_buf.export_sync_file().is_some();
+
+            let mut texture = unsafe {
+                self.texture_from_raw(
+                    raw,
+                    desc,
+                    None,
+                    crate::vulkan::TextureMemory::Dedicated(memory),
+                )
+            };
+            texture.present_transition = if shared
+                .enabled_extensions
+                .contains(&ext::queue_family_foreign::NAME)
+            {
+                PresentTransition::ReleaseToForeign
+            } else {
+                PresentTransition::ReleaseToExternal
+            };
+            texture.dma_buf = Some(dma_buf);
+            Ok(Some(texture))
+        }
+    }
+
+    impl Queue {
+        /// Orders the next submissions after the conflicting accesses of the
+        /// other users of `texture`: on the GPU with sync files, by blocking
+        /// otherwise.
+        pub fn acquire_shared_texture(&self, texture: &Texture) -> Result<(), DeviceError> {
+            let Some(dma_buf) = &texture.dma_buf else {
+                return Ok(());
+            };
+            let Some(sync_file) = dma_buf
+                .sync_files
+                .then(|| dma_buf.export_sync_file())
+                .flatten()
+            else {
+                dma_buf.wait_idle();
+                return Ok(());
+            };
+            let device = &self.device;
+            let fns = device.extension_fns.external_semaphore_fd.as_ref();
+            let fns = fns.ok_or(DeviceError::Unexpected)?;
+            let semaphore = device.new_binary_semaphore("shared texture acquire")?;
+            let raw_fd = sync_file.into_raw_fd();
+            let info = vk::ImportSemaphoreFdInfoKHR::default()
+                .semaphore(semaphore)
+                .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                .handle_type(SYNC_FD)
+                .fd(raw_fd);
+            if let Err(e) = unsafe { fns.import_semaphore_fd(&info) } {
+                drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+                unsafe { device.raw.destroy_semaphore(semaphore, None) };
+                return Err(map_host_device_oom_err(e));
+            }
+            // Submissions run in order, so the ones that use the texture run
+            // after the next one.
+            self.add_wait_semaphore(semaphore, None, vk::PipelineStageFlags::ALL_COMMANDS);
+            self.owned_semaphores.lock().staged.push(semaphore);
+            Ok(())
+        }
+
+        /// Makes the next submission release `texture` to its other users.
+        /// Pass the result to [`Self::finish_shared_release`] once it is submitted.
+        pub fn stage_shared_release(
+            &self,
+            texture: &Texture,
+        ) -> Result<Option<vk::Semaphore>, DeviceError> {
+            if !texture.dma_buf.as_ref().is_some_and(|d| d.sync_files) {
+                return Ok(None);
+            }
+            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FD);
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+            let semaphore = unsafe { self.device.raw.create_semaphore(&info, None) }
+                .map_err(map_host_device_oom_err)?;
+            self.add_signal_semaphore(semaphore, None);
+            self.owned_semaphores.lock().staged.push(semaphore);
+            Ok(Some(semaphore))
+        }
+
+        /// Returns whether the caller must wait for the submission that
+        /// releases `texture` before its other users may use it.
+        pub fn finish_shared_release(
+            &self,
+            texture: &Texture,
+            release: Option<vk::Semaphore>,
+        ) -> bool {
+            let Some(dma_buf) = &texture.dma_buf else {
+                return false;
+            };
+            let fns = self.device.extension_fns.external_semaphore_fd.as_ref();
+            let (Some(semaphore), Some(fns)) = (release, fns) else {
+                return true;
+            };
+            let info = vk::SemaphoreGetFdInfoKHR::default()
+                .semaphore(semaphore)
+                .handle_type(SYNC_FD);
+            match unsafe { fns.get_semaphore_fd(&info) } {
+                // The submission has already completed.
+                Ok(-1) => false,
+                Ok(fd) => !dma_buf.import_sync_file(&unsafe { OwnedFd::from_raw_fd(fd) }),
+                Err(_) => true,
+            }
+        }
+    }
+}
+
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
+mod dma_buf {
+    use crate::{
+        vulkan::{Device, Queue, Texture},
+        DeviceError,
+    };
+
+    impl Device {
+        pub(super) unsafe fn create_dma_buf_texture(
+            &self,
+            _desc: &crate::TextureDescriptor,
+            _requested: &[u64],
+        ) -> Result<Option<Texture>, DeviceError> {
+            Ok(None)
+        }
+    }
+
+    impl Queue {
+        /// Only DMA-bufs need it.
+        pub fn acquire_shared_texture(&self, _texture: &Texture) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        /// Only DMA-bufs need it.
+        pub fn stage_shared_release(
+            &self,
+            _texture: &Texture,
+        ) -> Result<Option<ash::vk::Semaphore>, DeviceError> {
+            Ok(None)
+        }
+
+        /// Only DMA-bufs need it.
+        pub fn finish_shared_release(
+            &self,
+            _texture: &Texture,
+            _release: Option<ash::vk::Semaphore>,
+        ) -> bool {
+            false
+        }
     }
 }

@@ -4,7 +4,8 @@ use core::ops::Deref;
 use crate::*;
 
 pub use wgc::device::shared_texture::{
-    SharedFenceHandle, SharedTextureError, SharedTextureHandle, SHARED_TEXTURE_FORMATS,
+    DmaBufHandle, DmaBufPlane, SharedFenceHandle, SharedMemory, SharedTextureError,
+    SharedTextureHandle, SHARED_TEXTURE_FORMATS,
 };
 
 /// Describes a [`SharedTexture`].
@@ -18,6 +19,8 @@ pub struct SharedTextureDescriptor<'a> {
     pub format: TextureFormat,
     /// Allowed usages of the texture.
     pub usage: TextureUsages,
+    /// The kind of memory to share.
+    pub memory: SharedMemory<'a>,
 }
 
 /// A 2D texture whose memory can be shared with other APIs or processes.
@@ -28,7 +31,8 @@ pub struct SharedTextureDescriptor<'a> {
 /// including through a clone of the [`Texture`], is a validation error.
 ///
 /// Accesses are ordered with the other users of the memory through
-/// [`SharedFence`]s.
+/// [`SharedFence`]s. DMA-bufs are also synchronized by the kernel, so they need
+/// no fence.
 ///
 /// Created with [`Device::create_shared_texture`].
 #[derive(Debug)]
@@ -166,9 +170,8 @@ impl Device {
             .inner
             .as_core_opt()
             .ok_or(SharedTextureError::Unsupported)?;
-        let core = core_device
-            .wgpu_device
-            .create_shared_texture(&wgt::TextureDescriptor {
+        let core = core_device.wgpu_device.create_shared_texture(
+            &wgt::TextureDescriptor {
                 label: desc.label.map(Cow::Borrowed),
                 size: desc.size,
                 mip_level_count: 1,
@@ -178,7 +181,9 @@ impl Device {
                 usage: desc.usage,
                 view_formats: Vec::new(),
                 texture_binding_view_dimension: None,
-            })?;
+            },
+            desc.memory,
+        )?;
         let inner = crate::backend::wgpu_core::CoreTexture { wgpu_texture: core };
         Ok(SharedTexture {
             texture: Texture {

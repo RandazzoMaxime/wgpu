@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-/// The formats a shared texture can have.
+/// The formats a shared texture can have. DMA-bufs support all but `R32Float`.
 pub const SHARED_TEXTURE_FORMATS: &[wgt::TextureFormat] = &[
     wgt::TextureFormat::Bgra8Unorm,
     wgt::TextureFormat::Rgba8Unorm,
@@ -27,6 +27,18 @@ pub const SHARED_TEXTURE_FORMATS: &[wgt::TextureFormat] = &[
     wgt::TextureFormat::Rgba16Float,
     wgt::TextureFormat::R32Float,
 ];
+
+/// The kind of memory a shared texture is created with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SharedMemory<'a> {
+    /// An `IOSurface` on Apple platforms, a shared heap on DX12, an opaque
+    /// file descriptor or Win32 handle on Vulkan.
+    #[default]
+    Native,
+    /// A DMA-buf (Vulkan on Linux and Android) with one of the DRM format
+    /// `modifiers` the other users can import, or any if it is empty.
+    DmaBuf { modifiers: &'a [u64] },
+}
 
 #[derive(Clone, Debug, Error)]
 #[non_exhaustive]
@@ -37,7 +49,9 @@ pub enum SharedTextureError {
         "Shared textures must be 2D, with one mip level, one layer, one sample and no view formats"
     )]
     InvalidDescriptor,
-    #[error("Textures of format {0:?} with these usages cannot be shared by this device")]
+    #[error(
+        "Textures of format {0:?} with these usages cannot be shared with this kind of memory"
+    )]
     UnsupportedFormat(wgt::TextureFormat),
     #[error("The native handle could not be exported")]
     ExportFailed,
@@ -65,6 +79,27 @@ impl WebGpuError for SharedTextureError {
     }
 }
 
+/// One memory plane of a DMA-buf.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    pub offset: u64,
+    pub stride: u64,
+}
+
+/// What importers of a DMA-buf need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufHandle {
+    /// A new file descriptor, owned by the caller.
+    pub fd: i32,
+    /// The `DRM_FORMAT_*` four character code.
+    pub fourcc: u32,
+    /// The DRM format modifier.
+    pub modifier: u64,
+    /// The memory planes, of which the first `plane_count` are used.
+    pub planes: [DmaBufPlane; 4],
+    pub plane_count: u32,
+}
+
 /// Native handle of a shared texture's memory.
 ///
 /// `IoSurface` is borrowed from the texture. The caller owns the other handles.
@@ -79,6 +114,8 @@ pub enum SharedTextureHandle {
     VulkanOpaqueFd { fd: i32, size: u64 },
     /// An `OPAQUE_WIN32` NT handle and the size of its allocation (Vulkan).
     VulkanOpaqueWin32 { handle: NonNull<c_void>, size: u64 },
+    /// A DMA-buf (Vulkan on Linux and Android).
+    DmaBuf(DmaBufHandle),
 }
 
 /// Native handle of a [`SharedFence`].
@@ -247,6 +284,7 @@ impl Device {
     pub fn create_shared_texture(
         self: &Arc<Self>,
         desc: &TextureDescriptor,
+        memory: SharedMemory,
     ) -> Result<Arc<Texture>, SharedTextureError> {
         use crate::LabelHelpers as _;
 
@@ -279,7 +317,7 @@ impl Device {
             view_formats: alloc::vec::Vec::new(),
             texture_binding_view_dimension: self.resolve_texture_binding_view_dimension(desc),
         };
-        let raw = self.create_shared_hal_texture(&hal_desc)?;
+        let raw = self.create_shared_hal_texture(&hal_desc, memory)?;
         let state = SharedTextureState {
             access: Mutex::new(rank::TEXTURE_SHARED_ACCESS, None),
         };
@@ -300,14 +338,24 @@ impl Device {
     fn create_shared_hal_texture(
         &self,
         desc: &hal::TextureDescriptor,
+        memory: SharedMemory,
     ) -> Result<alloc::boxed::Box<dyn hal::DynTexture>, SharedTextureError> {
+        let unsupported = SharedTextureError::UnsupportedFormat(desc.format);
         let oom = |e: hal::DeviceError| self.handle_hal_error_with_nonfatal_oom(e);
 
         #[cfg(vulkan)]
         if let Ok(raw_device) = hal_device::<hal::vulkan::Device>(self) {
-            let raw = unsafe { raw_device.create_shared_texture(desc) }.map_err(oom)?;
-            let raw = raw.ok_or(SharedTextureError::UnsupportedFormat(desc.format))?;
-            return Ok(alloc::boxed::Box::new(raw));
+            use hal::vulkan::SharedMemoryKind as Kind;
+            let kind = match memory {
+                SharedMemory::Native => Kind::Native,
+                SharedMemory::DmaBuf { modifiers } => Kind::DmaBuf { modifiers },
+            };
+            let raw = unsafe { raw_device.create_shared_texture(desc, kind) }.map_err(oom)?;
+            return Ok(alloc::boxed::Box::new(raw.ok_or(unsupported)?));
+        }
+
+        if memory != SharedMemory::Native {
+            return Err(unsupported);
         }
 
         #[cfg(metal)]
@@ -402,6 +450,27 @@ impl Texture {
                         let handle = handle(raw as _)?;
                         SharedTextureHandle::VulkanOpaqueWin32 { handle, size }
                     }
+                    H::DmaBuf {
+                        fd,
+                        fourcc,
+                        modifier,
+                        planes: raw_planes,
+                    } => {
+                        let mut planes = [DmaBufPlane::default(); 4];
+                        for (plane, raw) in planes.iter_mut().zip(&raw_planes) {
+                            *plane = DmaBufPlane {
+                                offset: raw.offset,
+                                stride: raw.stride,
+                            };
+                        }
+                        SharedTextureHandle::DmaBuf(DmaBufHandle {
+                            fd,
+                            fourcc,
+                            modifier,
+                            planes,
+                            plane_count: raw_planes.len() as u32,
+                        })
+                    }
                 },
             );
         }
@@ -435,18 +504,31 @@ impl Texture {
     }
 
     /// Starts using the texture. Submissions that use it wait on the GPU until
-    /// `wait` is reached.
+    /// `wait` is reached, and, for DMA-bufs, until the other users of the
+    /// memory are done with their conflicting accesses.
+    #[cfg_attr(not(vulkan), allow(unused_variables))]
     pub fn begin_shared_access(
         &self,
         wait: Option<(&SharedFence, u64)>,
     ) -> Result<(), SharedTextureError> {
+        use crate::resource::RawResourceAccess as _;
+
         let state = self.shared_state()?;
         if let Some((fence, _)) = wait {
             self.same_device(&fence.device)?;
         }
+        let guard = self.device.snatchable_lock.read();
+        let raw = self.try_raw(&guard)?.as_any();
         let mut access = state.access.lock();
         if access.is_some() {
             return Err(SharedTextureError::AlreadyAccessed(self.error_ident()));
+        }
+        #[cfg(vulkan)]
+        if let Some(raw) = raw.downcast_ref::<hal::vulkan::Texture>() {
+            let queue = self.device.get_queue().ok_or(DeviceError::Lost)?;
+            hal_queue::<hal::vulkan::Queue>(&queue)?
+                .acquire_shared_texture(raw)
+                .map_err(|e| self.device.handle_hal_error(e))?;
         }
         *access = Some(wait.map(|(fence, value)| (fence.raw.clone(), value)));
         Ok(())
@@ -455,6 +537,7 @@ impl Texture {
     /// Stops using the texture, and releases it to the other users of the
     /// memory. `signal` is reached once every submission that used the texture
     /// has completed.
+    #[cfg_attr(not(vulkan), allow(unused_variables))]
     pub fn end_shared_access(
         self: &Arc<Self>,
         queue: &Arc<Queue>,
@@ -472,10 +555,44 @@ impl Texture {
         // Submissions are executed in order, so this one releases and signals
         // after every submission that used the texture, including its pending
         // writes.
-        queue.release_shared_texture(self, |_| match signal {
-            Some((fence, value)) => fence.raw.stage_signal(queue, value),
-            None => Ok(()),
+        #[cfg(vulkan)]
+        let mut release = None;
+        let index = queue.release_shared_texture(self, |raw| {
+            if let Some((fence, value)) = signal {
+                fence.raw.stage_signal(queue, value)?;
+            }
+            #[cfg(vulkan)]
+            if let Some(raw) = raw.as_any().downcast_ref::<hal::vulkan::Texture>() {
+                release = hal_queue::<hal::vulkan::Queue>(queue)?
+                    .stage_shared_release(raw)
+                    .map_err(|e| self.device.handle_hal_error(e))?;
+            }
+            Ok(())
         })?;
+
+        #[cfg(vulkan)]
+        let needs_wait = {
+            use crate::resource::RawResourceAccess as _;
+            let guard = self.device.snatchable_lock.read();
+            let raw = self.try_raw(&guard)?.as_any();
+            match raw.downcast_ref::<hal::vulkan::Texture>() {
+                Some(raw) => {
+                    hal_queue::<hal::vulkan::Queue>(queue)?.finish_shared_release(raw, release)
+                }
+                None => false,
+            }
+        };
+        #[cfg(not(vulkan))]
+        let needs_wait = false;
+        if needs_wait {
+            // The other users of the memory cannot wait for the GPU.
+            unsafe {
+                self.device
+                    .raw()
+                    .wait(self.device.fence.as_ref(), index, None)
+            }
+            .map_err(|e| self.device.handle_hal_error(e))?;
+        }
         Ok(())
     }
 }

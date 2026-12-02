@@ -3,6 +3,8 @@
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(target_os = "linux")]
+mod dma_buf;
 #[cfg(windows)]
 mod dx12;
 
@@ -22,6 +24,8 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     ]);
     #[cfg(target_vendor = "apple")]
     apple::all_tests(vec);
+    #[cfg(target_os = "linux")]
+    dma_buf::all_tests(vec);
     #[cfg(windows)]
     dx12::all_tests(vec);
 }
@@ -35,8 +39,9 @@ fn params() -> TestParameters {
     ))
 }
 
-fn create(device: &Device) -> SharedTexture {
-    let desc = SharedTextureDescriptor {
+fn descriptor(memory: SharedMemory<'_>) -> SharedTextureDescriptor<'_> {
+    SharedTextureDescriptor {
+        memory,
         label: Some("shared"),
         size: Extent3d {
             width: SIZE,
@@ -45,7 +50,11 @@ fn create(device: &Device) -> SharedTexture {
         },
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
-    };
+    }
+}
+
+fn create(device: &Device) -> SharedTexture {
+    let desc = descriptor(SharedMemory::Native);
     device.create_shared_texture(&desc).unwrap()
 }
 
@@ -58,7 +67,7 @@ fn copy_out(device: &Device, texture: &Texture) -> (ReadbackBuffers, CommandBuff
 }
 
 /// What the simulated other users of the memory write and check.
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 mod other_user {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -178,6 +187,7 @@ static SHARED_TEXTURE_INVALID: GpuTestConfiguration = GpuTestConfiguration::new(
     .parameters(params())
     .run_sync(|ctx| {
         let desc = |format, depth_or_array_layers| SharedTextureDescriptor {
+            memory: Default::default(),
             label: None,
             size: Extent3d {
                 width: SIZE,

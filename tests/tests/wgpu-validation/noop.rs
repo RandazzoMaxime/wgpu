@@ -142,6 +142,7 @@ fn shared_textures_are_unsupported() {
     ));
     assert!(matches!(
         device.create_shared_texture(&wgpu::SharedTextureDescriptor {
+            memory: Default::default(),
             label: None,
             size: wgpu::Extent3d {
                 width: 4,

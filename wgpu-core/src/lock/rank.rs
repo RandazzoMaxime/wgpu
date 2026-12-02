@@ -139,6 +139,7 @@ define_lock_ranks! {
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank DEVICE_SNATCHABLE_LOCK "Device::snatchable_lock" followed by {
+        TEXTURE_SHARED_ACCESS,
         BUFFER_MAP_STATE,
         COMMAND_BUFFER_DATA,
         DEVICE_COMMAND_INDICES,

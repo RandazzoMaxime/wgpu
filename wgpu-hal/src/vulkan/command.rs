@@ -12,9 +12,11 @@ const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 /// textures.
 fn barrier_image_layout(texture: &super::Texture, usage: wgt::TextureUses) -> vk::ImageLayout {
     match (usage, texture.present_transition) {
-        (wgt::TextureUses::PRESENT, super::PresentTransition::ReleaseToExternal) => {
-            vk::ImageLayout::GENERAL
-        }
+        (
+            wgt::TextureUses::PRESENT,
+            super::PresentTransition::ReleaseToExternal
+            | super::PresentTransition::ReleaseToForeign,
+        ) => vk::ImageLayout::GENERAL,
         _ => conv::derive_image_layout(usage, texture.format),
     }
 }
@@ -27,11 +29,12 @@ fn present_ownership_transfer(
     usage: &crate::StateTransition<wgt::TextureUses>,
     family_index: u32,
 ) -> Option<crate::QueueFamilyOwnershipTransfer> {
-    if texture.present_transition != super::PresentTransition::ReleaseToExternal {
-        return None;
-    }
+    let external = match texture.present_transition {
+        super::PresentTransition::PresentSrc => return None,
+        super::PresentTransition::ReleaseToExternal => crate::QueueFamily::External,
+        super::PresentTransition::ReleaseToForeign => crate::QueueFamily::Foreign,
+    };
     let local = crate::QueueFamily::Explicit(family_index);
-    let external = crate::QueueFamily::External;
     if usage.to == wgt::TextureUses::PRESENT {
         Some(crate::QueueFamilyOwnershipTransfer {
             src: local,

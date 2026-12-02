@@ -441,6 +441,8 @@ struct DeviceExtensionFunctions {
     metal_objects: Option<ext::metal_objects::Device>,
     #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
     external_semaphore_fd: Option<khr::external_semaphore_fd::Device>,
+    #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
+    image_drm_format_modifier: Option<ext::image_drm_format_modifier::Device>,
 }
 
 struct RayTracingDeviceExtensionFunctions {
@@ -823,6 +825,8 @@ pub struct Queue {
     ///
     /// Set only through [`Queue::set_next_submit_chain()`].
     next_submit_chain: Mutex<Option<PnextChain>>,
+    /// Semaphores created for one submission, destroyed once it completes.
+    owned_semaphores: Mutex<OwnedSemaphores>,
 }
 
 impl fmt::Debug for Queue {
@@ -835,6 +839,7 @@ impl fmt::Debug for Queue {
             signal_semaphores: _,
             wait_semaphores: _,
             next_submit_chain: _,
+            owned_semaphores: _,
         } = self;
         f.debug_struct("Queue")
             .field("family_index", family_index)
@@ -851,6 +856,7 @@ impl Queue {
 impl Drop for Queue {
     fn drop(&mut self) {
         unsafe { self.relay_semaphores.lock().destroy(&self.device.raw) };
+        unsafe { self.owned_semaphores.lock().destroy_all(&self.device.raw) };
     }
 }
 #[derive(Debug)]
@@ -1017,6 +1023,9 @@ enum PresentTransition {
     PresentSrc,
     /// Releases to `VK_QUEUE_FAMILY_EXTERNAL` in `GENERAL`; the transition back acquires it.
     ReleaseToExternal,
+    /// Releases to `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL`; the transition back acquires it.
+    #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
+    ReleaseToForeign,
 }
 
 #[derive(Debug)]
@@ -1028,6 +1037,8 @@ pub struct Texture {
     identity: ResourceIdentity<vk::Image>,
     /// What a transition of this texture to `TextureUses::PRESENT` does.
     present_transition: PresentTransition,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    dma_buf: Option<DmaBuf>,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -1722,6 +1733,16 @@ impl crate::Queue for Queue {
                 .queue_submit(self.raw, &[vk_info], fence_raw)
                 .map_err(map_host_device_oom_and_lost_err)?
         };
+
+        let mut owned = self.owned_semaphores.lock();
+        if owned.has_retired() {
+            let latest = signal_fence.get_latest(
+                &self.device.raw,
+                self.device.extension_fns.timeline_semaphore.as_ref(),
+            )?;
+            unsafe { owned.destroy_completed(&self.device.raw, latest) };
+        }
+        owned.submitted(signal_value);
         Ok(())
     }
 
