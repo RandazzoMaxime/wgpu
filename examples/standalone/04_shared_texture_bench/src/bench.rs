@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
+#[cfg(target_vendor = "apple")]
 use objc2::{msg_send, runtime::AnyObject};
+#[cfg(target_vendor = "apple")]
 use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
 
 const WARMUP: usize = 20;
@@ -34,7 +36,7 @@ struct Phases {
 
 impl Phases {
     fn sample_memory(&mut self, device: &wgpu::Device) {
-        self.ram_peak = self.ram_peak.max(phys_footprint());
+        self.ram_peak = self.ram_peak.max(phys_footprint().unwrap_or(0));
         if let Some(gpu) = gpu_allocated(device) {
             self.gpu_peak = Some(self.gpu_peak.unwrap_or(0).max(gpu));
         }
@@ -62,22 +64,36 @@ fn stats(samples: &[Duration]) -> (f64, f64) {
     (p(0.5), p(0.99))
 }
 
-fn phys_footprint() -> u64 {
-    let mut info: libc::rusage_info_v4 = unsafe { core::mem::zeroed() };
-    let ret = unsafe {
-        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast())
-    };
-    assert_eq!(ret, 0);
-    info.ri_phys_footprint
+/// The memory footprint of the process, where it can be measured.
+fn phys_footprint() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut info: libc::rusage_info_v4 = unsafe { core::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast())
+        };
+        assert_eq!(ret, 0);
+        Some(info.ri_phys_footprint)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    None
 }
 
+/// The GPU memory allocated by the device, where it can be measured.
 fn gpu_allocated(device: &wgpu::Device) -> Option<u64> {
-    use objc2_metal::MTLDevice as _;
-    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
-    Some(hal.raw_device().currentAllocatedSize() as u64)
+    #[cfg(target_vendor = "apple")]
+    {
+        use objc2_metal::MTLDevice as _;
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+        Some(hal.raw_device().currentAllocatedSize() as u64)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = device;
+        None
+    }
 }
 
-/// Fills the rows of a frame, `stride` bytes apart from `base`.
 fn fill(frame: u32, width: u32, height: u32, base: *mut u8, stride: usize) {
     for y in 0..height {
         let row = unsafe { base.add(y as usize * stride) }.cast::<u32>();
@@ -240,9 +256,8 @@ fn run_copy(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32)
     phases
 }
 
-fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Phases {
-    let renderer = Renderer::new(device, width, height);
-    let shared = device
+fn create_shared(device: &wgpu::Device, width: u32, height: u32) -> wgpu::SharedTexture {
+    device
         .create_shared_texture(&wgpu::SharedTextureDescriptor {
             memory: Default::default(),
             label: Some("frame"),
@@ -254,7 +269,14 @@ fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u3
             format: FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// The producer is the CPU, which writes into the `IOSurface`.
+#[cfg(target_vendor = "apple")]
+fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Phases {
+    let renderer = Renderer::new(device, width, height);
+    let shared = create_shared(device, width, height);
     let fence = device.create_shared_fence().unwrap();
     let wgpu::SharedTextureHandle::IoSurface(surface) = shared.native_handle().unwrap() else {
         unreachable!()
@@ -291,6 +313,32 @@ fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u3
     phases
 }
 
+/// Without a producer: the texture is drawn as it is, to measure what an
+/// access costs. Compare it with the transfer and draw phases of the copy.
+#[cfg(not(target_vendor = "apple"))]
+fn run_shared(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Phases {
+    let renderer = Renderer::new(device, width, height);
+    let shared = create_shared(device, width, height);
+    let fence = device
+        .supports_shared_fences()
+        .then(|| device.create_shared_fence().unwrap());
+    let mut phases = Phases::default();
+    for i in 0..WARMUP + FRAMES {
+        let t0 = Instant::now();
+        let access = shared.begin_access(queue, None).unwrap();
+        let t1 = Instant::now();
+        renderer.draw(device, queue, &access);
+        phases.sample_memory(device);
+        access
+            .end(fence.as_ref().map(|fence| (fence, i as u64 + 1)))
+            .unwrap();
+        wait(device);
+        let t2 = Instant::now();
+        phases.record(i, [t0, t0, t1, t2]);
+    }
+    phases
+}
+
 fn report(name: &str, phases: &Phases) {
     let cell = |s: &[Duration]| {
         let (p50, p99) = stats(s);
@@ -307,7 +355,7 @@ fn report(name: &str, phases: &Phases) {
 
 pub fn main() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::METAL | wgpu::Backends::VULKAN,
+        backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
@@ -330,6 +378,8 @@ pub fn main() {
             "  {:<8} | {:^17} | {:^17} | {:^17} | {:^17}",
             "path", "produce", "transfer", "draw+wait", "total"
         );
+        #[cfg(not(target_vendor = "apple"))]
+        println!("  (shared has no producer here: compare it with transfer + draw+wait of copy)");
         // Warms up both paths so lazy driver allocations are not measured.
         run_copy(&device, &queue, 256, 256);
         run_shared(&device, &queue, 256, 256);
@@ -344,17 +394,16 @@ pub fn main() {
                 } else {
                     run_copy(&device, &queue, width, height)
                 };
-                let (ram1, gpu1) = (phases.ram_peak, phases.gpu_peak);
                 report(if shared { "shared" } else { "copy" }, &phases);
-                let gpu = match (gpu0, gpu1) {
+                let delta = |before: Option<u64>, peak: Option<u64>| match (before, peak) {
                     (Some(a), Some(b)) => format!("{:+.1} MiB", (b as f64 - a as f64) / 1048576.0),
                     _ => "n/a".into(),
                 };
                 println!(
-                    "  {:<8}   peak RAM phys_footprint {:+.1} MiB (peak {:.1} MiB), peak GPU allocated {gpu}",
+                    "  {:<8}   peak RAM phys_footprint {}, peak GPU allocated {}",
                     "",
-                    (ram1 as f64 - ram0 as f64) / 1048576.0,
-                    ram1 as f64 / 1048576.0
+                    delta(ram0, ram0.map(|_| phases.ram_peak)),
+                    delta(gpu0, phases.gpu_peak)
                 );
                 wait(&device);
             }
