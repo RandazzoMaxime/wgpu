@@ -23,7 +23,9 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
 }
 
 fn params() -> TestParameters {
-    TestParameters::default().skip(wgpu_test::FailureCase::backend(!Backends::METAL))
+    TestParameters::default().skip(wgpu_test::FailureCase::backend(
+        !(Backends::METAL | Backends::VULKAN),
+    ))
 }
 
 fn surface(texture: &SharedTexture) -> &IOSurfaceRef {

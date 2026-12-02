@@ -125,6 +125,7 @@ web-sys = { workspace = true, features = [
 cargo_metadata.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
+wgpu = { workspace = true, features = ["vulkan-portability"] }
 objc2.workspace = true
 objc2-io-surface = { workspace = true, features = ["IOSurfaceTypes", "libc"] }
 

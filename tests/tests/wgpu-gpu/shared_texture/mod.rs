@@ -26,7 +26,9 @@ const SIZE: u32 = 64;
 const ROW_BYTES: u32 = SIZE * 4;
 
 fn params() -> TestParameters {
-    TestParameters::default().skip(wgpu_test::FailureCase::backend(!Backends::METAL))
+    TestParameters::default().skip(wgpu_test::FailureCase::backend(
+        !(Backends::METAL | Backends::VULKAN),
+    ))
 }
 
 fn create(device: &Device) -> SharedTexture {
@@ -85,6 +87,12 @@ mod other_user {
         assert!(!done.load(Ordering::SeqCst), "the work did not wait");
         done
     }
+}
+
+/// Closes a file descriptor that was exported to the caller.
+#[cfg(unix)]
+fn close(fd: i32) {
+    drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
 }
 
 fn clear(device: &Device, queue: &Queue, texture: &Texture, color: Color) {
@@ -209,7 +217,11 @@ static SHARED_TEXTURE_INVALID: GpuTestConfiguration = GpuTestConfiguration::new(
 
 #[apply(gpu_test!)]
 static SHARED_TEXTURE_UNSUPPORTED: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(TestParameters::default().skip(wgpu_test::FailureCase::backend(Backends::METAL)))
+    .parameters(
+        TestParameters::default().skip(wgpu_test::FailureCase::backend(
+            Backends::METAL | Backends::VULKAN,
+        )),
+    )
     .run_sync(|ctx| {
         assert!(!ctx.device.supports_shared_textures());
         assert!(matches!(
@@ -222,6 +234,10 @@ static SHARED_TEXTURE_UNSUPPORTED: GpuTestConfiguration = GpuTestConfiguration::
 static SHARED_TEXTURE_FENCE_SIGNALS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(params())
     .run_async(|ctx| async move {
+        if !ctx.device.supports_shared_fences() {
+            eprintln!("The device cannot export fences, skipping");
+            return;
+        }
         let shared = create(&ctx.device);
         let fence = ctx.device.create_shared_fence().unwrap();
 
@@ -248,8 +264,30 @@ static SHARED_TEXTURE_NATIVE_HANDLES: GpuTestConfiguration = GpuTestConfiguratio
     .run_sync(|ctx| {
         let shared = create(&ctx.device);
         let texture = shared.native_handle().unwrap();
+        #[cfg(unix)]
+        if let SharedTextureHandle::VulkanOpaqueFd { fd, .. } = texture {
+            close(fd);
+        }
+        if !ctx.device.supports_shared_fences() {
+            eprintln!("The device cannot export fences, skipping the fence handle");
+            return;
+        }
         let fence = ctx.device.create_shared_fence().unwrap();
         let fence = fence.native_handle().unwrap();
-        assert!(matches!(texture, SharedTextureHandle::IoSurface(_)));
-        assert!(matches!(fence, SharedFenceHandle::MtlSharedEvent(_)));
+        match (texture, fence) {
+            (SharedTextureHandle::IoSurface(_), SharedFenceHandle::MtlSharedEvent(_)) => {}
+            #[cfg(unix)]
+            (
+                SharedTextureHandle::VulkanOpaqueFd { fd, size },
+                SharedFenceHandle::VulkanOpaqueFd(fence_fd),
+            ) => {
+                assert!(fd >= 0 && fence_fd >= 0 && size >= (ROW_BYTES * SIZE) as u64);
+                close(fence_fd);
+            }
+            (
+                SharedTextureHandle::VulkanOpaqueWin32 { .. },
+                SharedFenceHandle::VulkanOpaqueWin32(_),
+            ) => {}
+            other => panic!("unexpected handles {other:?}"),
+        }
     });

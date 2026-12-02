@@ -334,7 +334,7 @@ impl super::Device {
         }
     }
 
-    fn find_memory_type_index(
+    pub(super) fn find_memory_type_index(
         &self,
         type_bits_req: u32,
         flags_req: vk::MemoryPropertyFlags,

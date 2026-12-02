@@ -35,6 +35,8 @@ mod memory;
 mod pnext_chain;
 mod sampler;
 mod semaphore_list;
+mod shared;
+pub use shared::*;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
@@ -435,6 +437,10 @@ struct DeviceExtensionFunctions {
     external_memory_win32: Option<khr::external_memory_win32::Device>,
     #[cfg_attr(not(windows), allow(dead_code))]
     external_semaphore_win32: Option<khr::external_semaphore_win32::Device>,
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    metal_objects: Option<ext::metal_objects::Device>,
+    #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
+    external_semaphore_fd: Option<khr::external_semaphore_fd::Device>,
 }
 
 struct RayTracingDeviceExtensionFunctions {
@@ -1459,6 +1465,21 @@ pub struct FencePool {
 
 impl crate::DynFence for Fence {}
 
+/// The current value of the timeline semaphore `raw`.
+unsafe fn timeline_semaphore_value(
+    device: &ash::Device,
+    extension: Option<&ExtensionFn<khr::timeline_semaphore::Device>>,
+    raw: vk::Semaphore,
+) -> Result<u64, crate::DeviceError> {
+    unsafe {
+        match *extension.unwrap() {
+            ExtensionFn::Extension(ref ext) => ext.get_semaphore_counter_value(raw),
+            ExtensionFn::Promoted => device.get_semaphore_counter_value(raw),
+        }
+    }
+    .map_err(map_host_device_oom_and_lost_err)
+}
+
 impl Fence {
     /// Return the highest [`FenceValue`] among the signalled fences in `active`.
     ///
@@ -1499,14 +1520,7 @@ impl Fence {
     ) -> Result<crate::FenceValue, crate::DeviceError> {
         match *self {
             Self::TimelineSemaphore(raw) => unsafe {
-                Ok(match *extension.unwrap() {
-                    ExtensionFn::Extension(ref ext) => ext
-                        .get_semaphore_counter_value(raw)
-                        .map_err(map_host_device_oom_and_lost_err)?,
-                    ExtensionFn::Promoted => device
-                        .get_semaphore_counter_value(raw)
-                        .map_err(map_host_device_oom_and_lost_err)?,
-                })
+                timeline_semaphore_value(device, extension, raw)
             },
             Self::FencePool(ref pool) => {
                 let FencePool {

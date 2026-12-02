@@ -1,7 +1,7 @@
 #[cfg(dxgi)]
 pub(super) mod dxgi;
 
-#[cfg(metal)]
+#[cfg(any(metal, all(vulkan, target_vendor = "apple")))]
 pub(super) mod io_surface;
 
 #[cfg(dxgi)]

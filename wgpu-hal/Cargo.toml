@@ -93,6 +93,8 @@ vulkan = [
     "naga/spv-out",
     "wgpu-sync/std", # Required for send/sync
     "dep:android_system_properties",
+    "dep:objc2-core-foundation",
+    "dep:objc2-io-surface",
     "dep:arrayvec",
     "dep:ash",
     "dep:bytemuck",

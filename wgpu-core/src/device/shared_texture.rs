@@ -72,6 +72,10 @@ impl WebGpuError for SharedTextureError {
 pub enum SharedTextureHandle {
     /// An `IOSurfaceRef` (Metal, and Vulkan on Apple platforms).
     IoSurface(NonNull<c_void>),
+    /// An `OPAQUE_FD` file descriptor and the size of its allocation (Vulkan).
+    VulkanOpaqueFd { fd: i32, size: u64 },
+    /// An `OPAQUE_WIN32` NT handle and the size of its allocation (Vulkan).
+    VulkanOpaqueWin32 { handle: NonNull<c_void>, size: u64 },
 }
 
 /// Native handle of a [`SharedFence`].
@@ -82,6 +86,10 @@ pub enum SharedTextureHandle {
 pub enum SharedFenceHandle {
     /// An `id<MTLSharedEvent>` (Metal, and Vulkan on Apple platforms).
     MtlSharedEvent(NonNull<c_void>),
+    /// An `OPAQUE_FD` file descriptor to a timeline semaphore (Vulkan).
+    VulkanOpaqueFd(i32),
+    /// An `OPAQUE_WIN32` NT handle to a timeline semaphore (Vulkan).
+    VulkanOpaqueWin32(NonNull<c_void>),
 }
 
 /// The fence value the submissions of an access wait for.
@@ -98,6 +106,8 @@ pub(crate) struct SharedTextureState {
 enum RawSharedFence {
     #[cfg(metal)]
     Metal(hal::metal::SharedEvent),
+    #[cfg(vulkan)]
+    Vulkan(Arc<hal::vulkan::SharedSemaphore>),
 }
 
 fn hal_queue<Q: 'static>(queue: &Queue) -> Result<&Q, SharedTextureError> {
@@ -110,11 +120,18 @@ fn hal_device<D: 'static>(device: &Device) -> Result<&D, SharedTextureError> {
     raw.ok_or(SharedTextureError::Unsupported)
 }
 
+#[cfg(vulkan)]
+fn handle(raw: *mut c_void) -> Result<NonNull<c_void>, SharedTextureError> {
+    NonNull::new(raw).ok_or(SharedTextureError::ExportFailed)
+}
+
 impl RawSharedFence {
     fn completed_value(&self) -> u64 {
         match *self {
             #[cfg(metal)]
             Self::Metal(ref raw) => raw.signaled_value(),
+            #[cfg(vulkan)]
+            Self::Vulkan(ref raw) => raw.signaled_value().unwrap_or(0),
         }
     }
 
@@ -123,6 +140,8 @@ impl RawSharedFence {
         match *self {
             #[cfg(metal)]
             Self::Metal(ref raw) => raw.stage_wait(hal_queue(queue)?, value),
+            #[cfg(vulkan)]
+            Self::Vulkan(ref raw) => raw.stage_wait(hal_queue(queue)?, value),
         }
         Ok(())
     }
@@ -132,6 +151,8 @@ impl RawSharedFence {
         match *self {
             #[cfg(metal)]
             Self::Metal(ref raw) => raw.stage_signal(hal_queue(queue)?, value),
+            #[cfg(vulkan)]
+            Self::Vulkan(ref raw) => raw.stage_signal(hal_queue(queue)?, value),
         }
         Ok(())
     }
@@ -155,6 +176,19 @@ impl SharedFence {
         match self.raw {
             #[cfg(metal)]
             RawSharedFence::Metal(ref raw) => Ok(SharedFenceHandle::MtlSharedEvent(raw.as_ptr())),
+            #[cfg(vulkan)]
+            RawSharedFence::Vulkan(ref raw) => {
+                use hal::vulkan::SharedSemaphoreHandle as H;
+                Ok(
+                    match raw.export().map_err(|_| SharedTextureError::ExportFailed)? {
+                        H::MtlSharedEvent(event) => SharedFenceHandle::MtlSharedEvent(event),
+                        H::OpaqueFd(fd) => SharedFenceHandle::VulkanOpaqueFd(fd),
+                        H::OpaqueWin32(raw) => {
+                            SharedFenceHandle::VulkanOpaqueWin32(handle(raw as _)?)
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -162,11 +196,19 @@ impl SharedFence {
 impl Device {
     /// Whether this device can create shared textures.
     pub fn supports_shared_textures(&self) -> bool {
+        #[cfg(vulkan)]
+        if let Ok(raw) = hal_device::<hal::vulkan::Device>(self) {
+            return raw.supports_shared_memory();
+        }
         self.shares_natively()
     }
 
     /// Whether this device can create shared fences.
     pub fn supports_shared_fences(&self) -> bool {
+        #[cfg(vulkan)]
+        if let Ok(raw) = hal_device::<hal::vulkan::Device>(self) {
+            return raw.supports_shared_semaphores();
+        }
         self.shares_natively()
     }
 
@@ -233,6 +275,13 @@ impl Device {
     ) -> Result<alloc::boxed::Box<dyn hal::DynTexture>, SharedTextureError> {
         let oom = |e: hal::DeviceError| self.handle_hal_error_with_nonfatal_oom(e);
 
+        #[cfg(vulkan)]
+        if let Ok(raw_device) = hal_device::<hal::vulkan::Device>(self) {
+            let raw = unsafe { raw_device.create_shared_texture(desc) }.map_err(oom)?;
+            let raw = raw.ok_or(SharedTextureError::UnsupportedFormat(desc.format))?;
+            return Ok(alloc::boxed::Box::new(raw));
+        }
+
         #[cfg(metal)]
         if let Ok(raw_device) = hal_device::<hal::metal::Device>(self) {
             // Command buffers must be gated per submission before any of them
@@ -267,6 +316,12 @@ impl Device {
             return Ok(RawSharedFence::Metal(raw));
         }
 
+        #[cfg(vulkan)]
+        if let Ok(raw_device) = hal_device::<hal::vulkan::Device>(self) {
+            let raw = unsafe { raw_device.create_shared_semaphore() }.map_err(error)?;
+            return Ok(RawSharedFence::Vulkan(Arc::new(raw)));
+        }
+
         Err(SharedTextureError::Unsupported)
     }
 }
@@ -290,6 +345,25 @@ impl Texture {
         if let Some(raw) = raw.downcast_ref::<hal::metal::Texture>() {
             let surface = raw.io_surface().ok_or(SharedTextureError::ExportFailed)?;
             return Ok(SharedTextureHandle::IoSurface(surface));
+        }
+
+        #[cfg(vulkan)]
+        if let Some(raw) = raw.downcast_ref::<hal::vulkan::Texture>() {
+            use hal::vulkan::SharedMemoryHandle as H;
+            let raw_device = hal_device::<hal::vulkan::Device>(&self.device)?;
+            return Ok(
+                match raw_device
+                    .export_shared_texture(raw)
+                    .map_err(|_| SharedTextureError::ExportFailed)?
+                {
+                    H::IoSurface(surface) => SharedTextureHandle::IoSurface(surface),
+                    H::OpaqueFd { fd, size } => SharedTextureHandle::VulkanOpaqueFd { fd, size },
+                    H::OpaqueWin32 { handle: raw, size } => {
+                        let handle = handle(raw as _)?;
+                        SharedTextureHandle::VulkanOpaqueWin32 { handle, size }
+                    }
+                },
+            );
         }
 
         Err(SharedTextureError::Unsupported)
