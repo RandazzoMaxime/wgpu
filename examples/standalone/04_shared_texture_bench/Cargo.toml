@@ -1,0 +1,22 @@
+[package]
+name = "wgpu-example-04-shared-texture-bench"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[lints]
+
+[dependencies]
+pollster = "1.0"
+wgpu = { version = "30.0.0", features = ["vulkan-portability"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+objc2 = "0.6.3"
+objc2-io-surface = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "IOSurfaceRef",
+    "IOSurfaceTypes",
+    "libc",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
