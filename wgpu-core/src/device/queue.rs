@@ -120,6 +120,73 @@ impl Queue {
         self.life_tracker.lock()
     }
 
+    /// Transitions a shared texture to `PRESENT`, which releases it to the
+    /// other users of its memory, and submits.
+    ///
+    /// `before_submit` stages the waits and signals of the submission.
+    pub(crate) fn release_shared_texture(
+        &self,
+        texture: &Arc<Texture>,
+        before_submit: impl FnOnce(&dyn hal::DynTexture) -> Result<(), SharedTextureError>,
+    ) -> Result<SubmissionIndex, SharedTextureError> {
+        let snatch_guard = self.device.snatchable_lock.read();
+        let submission = self.allocate_submission(snatch_guard)?;
+        let index = submission.index;
+        let mut pending_writes = self.pending_writes.lock();
+
+        let raw_texture = texture.try_raw(&submission.snatch_guard)?;
+        self.transition_to_present(texture, &mut pending_writes, &submission.snatch_guard)?;
+        before_submit(raw_texture)?;
+        submission.submit(pending_writes)?;
+        Ok(index)
+    }
+
+    /// Transitions `texture` to `PRESENT` in the device tracker and on the
+    /// encoder of `pending_writes`. Returns `false` if it already was.
+    fn transition_to_present(
+        &self,
+        texture: &Arc<Texture>,
+        pending_writes: &mut PendingWrites,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<bool, DeviceError> {
+        let pending: Vec<track::PendingTransition<wgt::TextureUses>> = self
+            .device
+            .trackers
+            .lock()
+            .textures
+            .set_single(
+                texture,
+                texture.full_range.clone(),
+                wgt::TextureUses::PRESENT,
+            )
+            .collect();
+        if pending.is_empty() {
+            return Ok(false);
+        }
+
+        let raw_texture = texture.raw(snatch_guard).ok_or(DeviceError::Lost)?;
+        let barriers: Vec<hal::TextureBarrier<'_, dyn hal::DynTexture>> = pending
+            .into_iter()
+            .map(|pt| pt.into_hal(raw_texture))
+            .collect();
+        let encoder = pending_writes.activate();
+        // SAFETY:
+        // - The encoder is in the recording state after `activate()`
+        // - The texture is kept alive by adding it to `PendingWrites` below
+        unsafe {
+            encoder.transition_textures(&barriers);
+        }
+
+        // Add the texture to `PendingWrites`. This will cause `submit()` to:
+        // - Flush any pending writes to the texture.
+        // - Include the texture in `surface_textures` for the submission.
+        // - Keep the texture alive so the texture and its clear_view aren't
+        //   destroyed before the GPU finishes the `clear_texture` operation
+        //   encoded by `prepare_surface_texture_for_present`.
+        pending_writes.insert_texture(texture);
+        Ok(true)
+    }
+
     /// Ensure the surface texture is in the PRESENT state, clearing it if it was never rendered to.
     /// Submits any necessary work to the GPU before the HAL present call.
     ///
@@ -174,55 +241,15 @@ impl Queue {
         //
         // This has to be after any clear_texture call because clear_texture modifies the tracker state internally.
         // Computing transitions afterward ensures they reflect the actual current state.
-        let pending = {
-            let mut trackers = device.trackers.lock();
-            let pending: Vec<track::PendingTransition<wgt::TextureUses>> = trackers
-                .textures
-                .set_single(
-                    texture,
-                    texture.full_range.clone(),
-                    wgt::TextureUses::PRESENT,
-                )
-                .collect();
-            pending
-        };
-
-        if pending.is_empty() {
+        if !self.transition_to_present(texture, &mut pending_writes, &submission.snatch_guard)? {
             // This assert checks that we don't return here if we encoded a
             // clear operation for the texture, which would be a problem since
             // we haven't done anything yet to ensure it stays alive. If we
             // cleared the texture, then we must have produced a barrier to put
-            // it in PRESENT state, so `pending` will not be empty.
+            // it in PRESENT state.
             debug_assert!(!needs_clear);
             return Ok(());
         }
-
-        // Emit the transition barriers to PRESENT.
-        {
-            let raw_texture = texture
-                .raw(&submission.snatch_guard)
-                .ok_or(DeviceError::Lost)?;
-            let barriers: Vec<hal::TextureBarrier<'_, dyn hal::DynTexture>> = pending
-                .into_iter()
-                .map(|pt| pt.into_hal(raw_texture))
-                .collect();
-
-            let encoder = pending_writes.activate();
-            // SAFETY:
-            // - The encoder is in the recording state after `activate()`
-            // - The texture is kept alive by adding it to `PendingWrites` below
-            unsafe {
-                encoder.transition_textures(&barriers);
-            }
-        }
-
-        // Add the texture to `PendingWrites`. This will cause `submit()` to:
-        // - Flush any pending writes to the texture.
-        // - Include the texture in `surface_textures` for the submission.
-        // - Keep the texture alive so the texture and its clear_view aren't
-        //   destroyed before the GPU finishes the `clear_texture` operation
-        //   encoded above.
-        pending_writes.insert_texture(texture);
 
         submission.submit(pending_writes)?;
 

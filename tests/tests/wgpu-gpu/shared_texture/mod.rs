@@ -3,6 +3,8 @@
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(windows)]
+mod dx12;
 
 use wgpu::*;
 use wgpu_test::{
@@ -20,6 +22,8 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     ]);
     #[cfg(target_vendor = "apple")]
     apple::all_tests(vec);
+    #[cfg(windows)]
+    dx12::all_tests(vec);
 }
 
 const SIZE: u32 = 64;
@@ -54,7 +58,7 @@ fn copy_out(device: &Device, texture: &Texture) -> (ReadbackBuffers, CommandBuff
 }
 
 /// What the simulated other users of the memory write and check.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 mod other_user {
     use std::sync::{
         atomic::{AtomicBool, Ordering},

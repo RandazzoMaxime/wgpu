@@ -90,6 +90,9 @@ impl super::Device {
     /// Creates a 2D texture whose memory can be shared, or returns `None` if
     /// the driver cannot share such a texture.
     ///
+    /// The texture starts released to the other users of the memory: its
+    /// first transition from `TextureUses::PRESENT` acquires it.
+    ///
     /// # Safety
     ///
     /// `desc` must describe a 2D texture with one mip level, one layer, one
@@ -103,9 +106,11 @@ impl super::Device {
         }
         let info = image_info(self, desc, vk::ImageTiling::OPTIMAL);
         let (raw, memory) = unsafe { platform::create_image(self, desc, info) }?;
-        Ok(Some(unsafe {
+        let mut texture = unsafe {
             self.texture_from_raw(raw, desc, None, super::TextureMemory::Dedicated(memory))
-        }))
+        };
+        texture.present_transition = super::PresentTransition::ReleaseToExternal;
+        Ok(Some(texture))
     }
 
     /// Creates the image, and binds it to a new dedicated allocation that can

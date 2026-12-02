@@ -1,7 +1,8 @@
 //! Textures whose memory is shared with other APIs or processes.
 //!
 //! wgpu allocates the memory and exports it. The texture can only be used
-//! between [`Texture::begin_shared_access`] and [`Texture::end_shared_access`].
+//! between [`Texture::begin_shared_access`] and [`Texture::end_shared_access`],
+//! and is released to the other users of the memory outside of an access.
 
 use alloc::sync::Arc;
 use core::{ffi::c_void, ptr::NonNull};
@@ -282,13 +283,18 @@ impl Device {
         let state = SharedTextureState {
             access: Mutex::new(rank::TEXTURE_SHARED_ACCESS, None),
         };
-        Ok(self.create_texture_from_hal_inner(
+        let texture = self.create_texture_from_hal_inner(
             raw,
             desc,
             wgt::TextureUses::UNINITIALIZED,
             true,
             Some(state),
-        )?)
+        )?;
+        // Shared textures start released, so that the other users can use
+        // them first.
+        let queue = self.get_queue().ok_or(DeviceError::Lost)?;
+        queue.release_shared_texture(&texture, |_| Ok(()))?;
+        Ok(texture)
     }
 
     fn create_shared_hal_texture(
@@ -446,8 +452,9 @@ impl Texture {
         Ok(())
     }
 
-    /// Stops using the texture. `signal` is reached once every submission that
-    /// used the texture has completed.
+    /// Stops using the texture, and releases it to the other users of the
+    /// memory. `signal` is reached once every submission that used the texture
+    /// has completed.
     pub fn end_shared_access(
         self: &Arc<Self>,
         queue: &Arc<Queue>,
@@ -462,12 +469,13 @@ impl Texture {
             return Err(SharedTextureError::NotAccessed(self.error_ident()));
         }
 
-        if let Some((fence, value)) = signal {
-            fence.raw.stage_signal(queue, value)?;
-        }
-        // Submissions are executed in order, so this one signals after every
-        // submission that used the texture, including its pending writes.
-        queue.submit(&[]);
+        // Submissions are executed in order, so this one releases and signals
+        // after every submission that used the texture, including its pending
+        // writes.
+        queue.release_shared_texture(self, |_| match signal {
+            Some((fence, value)) => fence.raw.stage_signal(queue, value),
+            None => Ok(()),
+        })?;
         Ok(())
     }
 }
