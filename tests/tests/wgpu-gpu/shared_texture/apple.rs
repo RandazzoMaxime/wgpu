@@ -10,7 +10,9 @@ use wgpu::*;
 use wgpu_test::{apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
 
 use super::{
-    assert_blocked, clear, copy_out, create, pattern, pattern_image, MAGENTA, ROW_BYTES, SIZE,
+    clear, copy_out, create,
+    other_user::{assert_blocked, pattern, pattern_image},
+    MAGENTA, ROW_BYTES, SIZE,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {

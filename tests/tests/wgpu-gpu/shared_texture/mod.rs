@@ -5,6 +5,8 @@
 mod apple;
 #[cfg(target_os = "linux")]
 mod dma_buf;
+#[cfg(windows)]
+mod dx12;
 
 use wgpu::*;
 use wgpu_test::{
@@ -24,6 +26,8 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     apple::all_tests(vec);
     #[cfg(target_os = "linux")]
     dma_buf::all_tests(vec);
+    #[cfg(windows)]
+    dx12::all_tests(vec);
 }
 
 const SIZE: u32 = 64;
@@ -63,7 +67,7 @@ fn copy_out(device: &Device, texture: &Texture) -> (ReadbackBuffers, CommandBuff
 }
 
 /// What the simulated other users of the memory write and check.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 mod other_user {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -97,8 +101,6 @@ mod other_user {
         done
     }
 }
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-use other_user::{assert_blocked, pattern, pattern_image};
 
 /// Closes a file descriptor that was exported to the caller.
 #[cfg(unix)]
