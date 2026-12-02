@@ -484,7 +484,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
         let queue = &self.queue_shared.raw;
         let retain_references = self.shared.settings.retain_command_buffer_references;
-        let relay = self.queue_shared.relay.get();
+        let strict = self
+            .queue_shared
+            .strict_event_sync
+            .load(atomic::Ordering::Acquire);
 
         // Guard against exhausting Metal's command buffer budget. Use the hard
         // limit (`MAX_COMMAND_BUFFERS`) so we fail before Metal can hang inside
@@ -505,7 +508,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
             return Err(crate::DeviceError::Lost);
         }
 
-        let raw = autoreleasepool(move |_| {
+        let gate = if strict {
+            Some(
+                queue
+                    .device()
+                    .newEvent()
+                    .ok_or(crate::DeviceError::OutOfMemory)?,
+            )
+        } else {
+            None
+        };
+
+        let raw = autoreleasepool(|_| {
             let cmd_buf_ref = if retain_references {
                 queue.commandBuffer()
             } else {
@@ -515,12 +529,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if let Some(label) = label {
                 cmd_buf_ref.setLabel(Some(&NSString::from_str(label)));
             }
-            // If strict event sync is enabled on this queue, gate the
-            // CB on the relay event at the value the next submit will
-            // signal. The CB pauses at the start until the relay fires.
-            if let Some(relay) = relay {
-                let expected = relay.next_release_value.load(atomic::Ordering::Acquire);
-                cmd_buf_ref.encodeWaitForEvent_value(relay.event.as_ref(), expected);
+            if let Some(gate) = &gate {
+                cmd_buf_ref.encodeWaitForEvent_value(gate, 1);
             }
             cmd_buf_ref.to_owned()
         });
@@ -531,6 +541,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
         self.raw_cmd_buf = Some(raw);
+        self.gate = gate;
 
         Ok(())
     }
@@ -553,6 +564,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
         self.raw_cmd_buf = None;
+        self.gate = None;
         if had_command_buffer {
             self.queue_shared
                 .command_buffer_created_not_submitted
@@ -575,6 +587,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
+            gate: self.gate.take(),
             queue_shared: Arc::clone(&self.queue_shared),
             _icb_resources: core::mem::take(&mut self.deferred_multi_draw_resources),
         })
